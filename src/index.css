@@ -1,0 +1,86 @@
+@import "tailwindcss";
+
+:root {
+  --pd-forest: #285943;
+  --pd-forest-dark: #1E4433;
+  --pd-sage: #A8C99A;
+  --pd-cream: #F6F3E9;
+  --pd-orange: #F2B96F;
+  --pd-charcoal: #303A34;
+  --pd-white: #FFFFFF;
+  --pd-light-green: #EEF4ED;
+  --pd-muted: #8A928C;
+  --pd-border: #E5E9E3;
+}
+
+@layer base {
+  html {
+    scroll-behavior: smooth;
+    background-color: var(--pd-cream);
+    color: var(--pd-charcoal);
+    font-family: 'DM Sans', system-ui, -apple-system, sans-serif;
+  }
+
+  body {
+    margin: 0;
+    background-color: var(--pd-cream);
+    color: var(--pd-charcoal);
+    -webkit-font-smoothing: antialiased;
+    overflow-x: hidden;
+  }
+
+  h1, h2, h3, h4, h5, h6 {
+    font-family: 'Manrope', system-ui, sans-serif;
+    letter-spacing: -0.02em;
+  }
+
+  .tabular-nums {
+    font-variant-numeric: tabular-nums;
+  }
+
+  ::selection {
+    background-color: var(--pd-light-green);
+    color: var(--pd-forest);
+  }
+
+  a:focus-visible,
+  button:focus-visible,
+  input:focus-visible,
+  select:focus-visible,
+  textarea:focus-visible {
+    outline: 2px solid var(--pd-forest);
+    outline-offset: 2px;
+  }
+}
+
+.pd-nav-link {
+  position: relative;
+}
+
+.pd-nav-link::after {
+  content: '';
+  position: absolute;
+  left: 0;
+  right: 0;
+  bottom: 4px;
+  height: 2px;
+  background-color: var(--pd-forest);
+  border-radius: 2px;
+  transform: scaleX(0);
+  transform-origin: left center;
+  transition: transform 200ms cubic-bezier(0.16, 1, 0.3, 1);
+}
+
+.pd-nav-link:hover::after,
+.pd-nav-link:focus-visible::after {
+  transform: scaleX(1);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+    scroll-behavior: auto !important;
+  }
+}

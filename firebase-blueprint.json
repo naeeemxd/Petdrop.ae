@@ -1,0 +1,453 @@
+{
+  "entities": {
+    "User": {
+      "title": "User",
+      "description": "Authenticated PetDrop customer or staff account profile.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "display_name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "phone": { "type": "string", "maxLength": 32 },
+        "preferred_emirate": { "type": "string", "maxLength": 64 },
+        "locale": { "type": "string", "enum": ["en", "ar"] },
+        "marketing_opt_in": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "display_name", "created_at", "updated_at"]
+    },
+    "AdminMember": {
+      "title": "AdminMember",
+      "description": "Authorized staff role assignment document.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "role": { "type": "string", "enum": ["SUPER_ADMIN", "STORE_MANAGER", "INVENTORY_MANAGER", "ORDER_MANAGER"] },
+        "active": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "role", "active", "created_at", "updated_at"]
+    },
+    "Product": {
+      "title": "Product",
+      "description": "Storefront pet food, supplement, medicine, or accessory item.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 180 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 180, "pattern": "^[a-z0-9\\-]+$" },
+        "sku": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "brand_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "pet_type": { "type": "string", "enum": ["dog", "cat", "both", "small_pet"] },
+        "product_type": { "type": "string", "enum": ["food", "medicine", "supplement", "grooming", "toy", "accessory", "hygiene"] },
+        "description": { "type": "string", "maxLength": 4000 },
+        "images": { "type": "array" },
+        "price": { "type": "number" },
+        "compare_at_price": { "type": "number" },
+        "variants": { "type": "array" },
+        "stock": { "type": "number" },
+        "specifications": { "type": "object" },
+        "ingredients": { "type": "string", "maxLength": 2000 },
+        "medicine_information": { "type": "object" },
+        "prescription_required": { "type": "boolean" },
+        "featured": { "type": "boolean" },
+        "best_seller": { "type": "boolean" },
+        "published": { "type": "boolean" },
+        "rating": { "type": "number" },
+        "review_count": { "type": "number" },
+        "seo_title": { "type": "string", "maxLength": 160 },
+        "seo_description": { "type": "string", "maxLength": 320 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "sku", "brand_id", "category_id", "pet_type", "product_type", "price", "stock", "prescription_required", "published", "created_at", "updated_at"]
+    },
+    "Category": {
+      "title": "Category",
+      "description": "Catalog category or subcategory.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 2, "maxLength": 100 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 100, "pattern": "^[a-z0-9\\-]+$" },
+        "description": { "type": "string", "maxLength": 600 },
+        "image": { "type": "string", "maxLength": 500 },
+        "parent_id": { "type": "string", "maxLength": 128 },
+        "display_order": { "type": "number" },
+        "active": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "display_order", "active", "created_at", "updated_at"]
+    },
+    "Brand": {
+      "title": "Brand",
+      "description": "Trusted pet nutrition, pharmacy, and accessories manufacturer.",
+      "type": "object",
+      "properties": {
+        "name": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "slug": { "type": "string", "minLength": 1, "maxLength": 120, "pattern": "^[a-z0-9\\-]+$" },
+        "logo": { "type": "string", "maxLength": 500 },
+        "description": { "type": "string", "maxLength": 800 },
+        "website": { "type": "string", "maxLength": 300 },
+        "active": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["name", "slug", "active", "created_at", "updated_at"]
+    },
+    "Cart": {
+      "title": "Cart",
+      "description": "Persistent shopping cart owned by a signed-in user.",
+      "type": "object",
+      "properties": {
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "items": { "type": "array" },
+        "coupon_code": { "type": "string", "maxLength": 40 },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["user_id", "items", "updated_at"]
+    },
+    "Wishlist": {
+      "title": "Wishlist",
+      "description": "Saved favorite product IDs for a customer.",
+      "type": "object",
+      "properties": {
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "product_ids": { "type": "array" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["user_id", "product_ids", "updated_at"]
+    },
+    "Address": {
+      "title": "Address",
+      "description": "Customer delivery address with UAE Emirate defaults.",
+      "type": "object",
+      "properties": {
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "label": { "type": "string", "maxLength": 60 },
+        "full_name": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "phone": { "type": "string", "minLength": 7, "maxLength": 32 },
+        "country": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "emirate": { "type": "string", "minLength": 2, "maxLength": 64 },
+        "city": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "area": { "type": "string", "maxLength": 100 },
+        "street": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "building": { "type": "string", "maxLength": 100 },
+        "apartment": { "type": "string", "maxLength": 60 },
+        "postal_code": { "type": "string", "maxLength": 24 },
+        "delivery_instructions": { "type": "string", "maxLength": 400 },
+        "is_default": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["user_id", "full_name", "phone", "country", "emirate", "city", "street", "is_default", "created_at", "updated_at"]
+    },
+    "Order": {
+      "title": "Order",
+      "description": "Immutable customer order snapshot with pricing, tax, and fulfillment status.",
+      "type": "object",
+      "properties": {
+        "order_number": { "type": "string", "minLength": 4, "maxLength": 40 },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "idempotency_key": { "type": "string", "minLength": 8, "maxLength": 128 },
+        "items": { "type": "array" },
+        "customer_snapshot": { "type": "object" },
+        "shipping_address_snapshot": { "type": "object" },
+        "delivery_method": { "type": "string", "enum": ["standard", "express", "same_day"] },
+        "payment_method": { "type": "string", "enum": ["cod", "card_gateway"] },
+        "subtotal": { "type": "number" },
+        "discount": { "type": "number" },
+        "coupon_code": { "type": "string", "maxLength": 40 },
+        "shipping_fee": { "type": "number" },
+        "tax": { "type": "number" },
+        "total": { "type": "number" },
+        "currency": { "type": "string", "minLength": 3, "maxLength": 8 },
+        "payment_status": { "type": "string", "enum": ["Pending", "Awaiting Payment", "Paid", "Failed", "Refunded"] },
+        "order_status": { "type": "string", "enum": ["Pending", "Awaiting Payment", "Confirmed", "Processing", "Packed", "Shipped", "Out for Delivery", "Delivered", "Cancelled", "Refunded"] },
+        "prescription_status": { "type": "string", "enum": ["Not Required", "Required", "Uploaded", "Under Review", "Approved", "Rejected", "Expired"] },
+        "prescription_id": { "type": "string", "maxLength": 128 },
+        "server_signature": { "type": "string", "maxLength": 256 },
+        "timeline": { "type": "array" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["order_number", "user_id", "idempotency_key", "items", "customer_snapshot", "shipping_address_snapshot", "delivery_method", "payment_method", "subtotal", "discount", "shipping_fee", "tax", "total", "currency", "payment_status", "order_status", "prescription_status", "created_at", "updated_at"]
+    },
+    "Payment": {
+      "title": "Payment",
+      "description": "Payment intent and verified transaction status record.",
+      "type": "object",
+      "properties": {
+        "order_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "provider": { "type": "string", "enum": ["cod", "uae_gateway_sandbox", "stripe_uae", "telr", "network_international"] },
+        "amount": { "type": "number" },
+        "currency": { "type": "string", "maxLength": 8 },
+        "status": { "type": "string", "enum": ["Pending", "Awaiting Payment", "Paid", "Failed", "Refunded"] },
+        "intent_id": { "type": "string", "maxLength": 128 },
+        "idempotency_key": { "type": "string", "maxLength": 128 },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["order_id", "user_id", "provider", "amount", "currency", "status", "idempotency_key", "created_at", "updated_at"]
+    },
+    "Coupon": {
+      "title": "Coupon",
+      "description": "Promotional discount code configuration.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 2, "maxLength": 40 },
+        "type": { "type": "string", "enum": ["percentage", "fixed"] },
+        "value": { "type": "number" },
+        "min_order_amount": { "type": "number" },
+        "max_uses": { "type": "number" },
+        "uses_count": { "type": "number" },
+        "active": { "type": "boolean" },
+        "expires_at": { "type": "string", "format": "date-time" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "type", "value", "active", "created_at", "updated_at"]
+    },
+    "Review": {
+      "title": "Review",
+      "description": "Customer product review awaiting or granted moderation approval.",
+      "type": "object",
+      "properties": {
+        "product_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "author_name": { "type": "string", "minLength": 1, "maxLength": 100 },
+        "rating": { "type": "number" },
+        "title": { "type": "string", "maxLength": 140 },
+        "comment": { "type": "string", "minLength": 4, "maxLength": 1500 },
+        "verified_purchase": { "type": "boolean" },
+        "approved": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["product_id", "user_id", "author_name", "rating", "comment", "approved", "created_at", "updated_at"]
+    },
+    "InventoryRecord": {
+      "title": "InventoryRecord",
+      "description": "Warehouse inventory record per product SKU.",
+      "type": "object",
+      "properties": {
+        "product_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sku": { "type": "string", "maxLength": 64 },
+        "quantity_on_hand": { "type": "number" },
+        "reserved_quantity": { "type": "number" },
+        "reorder_threshold": { "type": "number" },
+        "supplier_name": { "type": "string", "maxLength": 120 },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["product_id", "sku", "quantity_on_hand", "reserved_quantity", "reorder_threshold", "updated_at"]
+    },
+    "InventoryMovement": {
+      "title": "InventoryMovement",
+      "description": "Immutable inventory stock adjustment audit record.",
+      "type": "object",
+      "properties": {
+        "product_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "sku": { "type": "string", "maxLength": 64 },
+        "delta": { "type": "number" },
+        "reason": { "type": "string", "enum": ["restock", "order_reservation", "order_fulfillment", "cancellation_release", "manual_adjustment", "damaged"] },
+        "actor_uid": { "type": "string", "maxLength": 128 },
+        "note": { "type": "string", "maxLength": 300 },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["product_id", "sku", "delta", "reason", "actor_uid", "created_at"]
+    },
+    "Prescription": {
+      "title": "Prescription",
+      "description": "Private veterinary prescription record with staff verification workflow.",
+      "type": "object",
+      "properties": {
+        "user_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "order_id": { "type": "string", "maxLength": 128 },
+        "pet_name": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "pet_species": { "type": "string", "enum": ["dog", "cat", "other"] },
+        "clinic_name": { "type": "string", "maxLength": 140 },
+        "vet_name": { "type": "string", "maxLength": 120 },
+        "file_name": { "type": "string", "minLength": 1, "maxLength": 200 },
+        "file_mime": { "type": "string", "maxLength": 80 },
+        "file_size_bytes": { "type": "number" },
+        "private_storage_ref": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "status": { "type": "string", "enum": ["Required", "Uploaded", "Under Review", "Approved", "Rejected", "Expired"] },
+        "review_notes": { "type": "string", "maxLength": 1000 },
+        "reviewed_by": { "type": "string", "maxLength": 128 },
+        "expires_at": { "type": "string", "format": "date-time" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["user_id", "pet_name", "pet_species", "file_name", "file_mime", "file_size_bytes", "private_storage_ref", "status", "created_at", "updated_at"]
+    },
+    "Banner": {
+      "title": "Banner",
+      "description": "Admin-managed promotional banner or announcement bar.",
+      "type": "object",
+      "properties": {
+        "placement": { "type": "string", "enum": ["announcement", "homepage_promo"] },
+        "headline": { "type": "string", "minLength": 2, "maxLength": 160 },
+        "description": { "type": "string", "maxLength": 400 },
+        "cta_label": { "type": "string", "maxLength": 60 },
+        "destination_url": { "type": "string", "maxLength": 300 },
+        "image": { "type": "string", "maxLength": 500 },
+        "active": { "type": "boolean" },
+        "starts_at": { "type": "string", "format": "date-time" },
+        "ends_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["placement", "headline", "active", "updated_at"]
+    },
+    "StoreSettings": {
+      "title": "StoreSettings",
+      "description": "Global admin-configurable brand, currency, UAE tax/delivery, and compliance flags.",
+      "type": "object",
+      "properties": {
+        "brand_name": { "type": "string", "maxLength": 80 },
+        "domain": { "type": "string", "maxLength": 120 },
+        "tagline": { "type": "string", "maxLength": 180 },
+        "currency_code": { "type": "string", "maxLength": 8 },
+        "vat_rate_percent": { "type": "number" },
+        "free_shipping_threshold": { "type": "number" },
+        "standard_shipping_fee": { "type": "number" },
+        "express_shipping_fee": { "type": "number" },
+        "cod_enabled": { "type": "boolean" },
+        "online_gateway_enabled": { "type": "boolean" },
+        "restricted_medicine_sales_enabled": { "type": "boolean" },
+        "support_email": { "type": "string", "maxLength": 120 },
+        "support_phone": { "type": "string", "maxLength": 40 },
+        "default_country": { "type": "string", "maxLength": 64 },
+        "emirates": { "type": "array" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["brand_name", "domain", "currency_code", "vat_rate_percent", "cod_enabled", "restricted_medicine_sales_enabled", "updated_at"]
+    },
+    "NewsletterSubscriber": {
+      "title": "NewsletterSubscriber",
+      "description": "Newsletter subscription email record.",
+      "type": "object",
+      "properties": {
+        "email": { "type": "string", "format": "email", "maxLength": 254 },
+        "source": { "type": "string", "maxLength": 60 },
+        "subscribed_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["email", "subscribed_at"]
+    },
+    "AuditLog": {
+      "title": "AuditLog",
+      "description": "Immutable admin and security event audit trail.",
+      "type": "object",
+      "properties": {
+        "actor_uid": { "type": "string", "maxLength": 128 },
+        "actor_email": { "type": "string", "maxLength": 254 },
+        "action": { "type": "string", "maxLength": 120 },
+        "resource_type": { "type": "string", "maxLength": 80 },
+        "resource_id": { "type": "string", "maxLength": 128 },
+        "details": { "type": "string", "maxLength": 800 },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actor_uid", "action", "resource_type", "created_at"]
+    },
+    "Notification": {
+      "title": "Notification",
+      "description": "Customer or admin notification event.",
+      "type": "object",
+      "properties": {
+        "user_id": { "type": "string", "maxLength": 128 },
+        "audience": { "type": "string", "enum": ["customer", "admin"] },
+        "title": { "type": "string", "maxLength": 160 },
+        "message": { "type": "string", "maxLength": 600 },
+        "channel": { "type": "string", "enum": ["in_app", "email"] },
+        "status": { "type": "string", "enum": ["queued", "sent", "failed", "read"] },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["audience", "title", "message", "channel", "status", "created_at"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/User" },
+      "description": "Customer profile records isolated by userId."
+    },
+    "/admins/{adminId}": {
+      "schema": { "$ref": "#/entities/AdminMember" },
+      "description": "Staff RBAC roles managed exclusively by SUPER_ADMIN."
+    },
+    "/products/{productId}": {
+      "schema": { "$ref": "#/entities/Product" },
+      "description": "Published pet food, wellness, medicine, and accessory catalog."
+    },
+    "/categories/{categoryId}": {
+      "schema": { "$ref": "#/entities/Category" },
+      "description": "Storefront categories and subcategories."
+    },
+    "/brands/{brandId}": {
+      "schema": { "$ref": "#/entities/Brand" },
+      "description": "Trusted pet-care brands."
+    },
+    "/carts/{userId}": {
+      "schema": { "$ref": "#/entities/Cart" },
+      "description": "Customer persistent shopping cart."
+    },
+    "/wishlists/{userId}": {
+      "schema": { "$ref": "#/entities/Wishlist" },
+      "description": "Customer saved wishlist product IDs."
+    },
+    "/addresses/{addressId}": {
+      "schema": { "$ref": "#/entities/Address" },
+      "description": "Customer saved delivery addresses."
+    },
+    "/orders/{orderId}": {
+      "schema": { "$ref": "#/entities/Order" },
+      "description": "Customer order snapshots and tracking timeline."
+    },
+    "/payments/{paymentId}": {
+      "schema": { "$ref": "#/entities/Payment" },
+      "description": "Payment intents and verified payment logs."
+    },
+    "/coupons/{couponId}": {
+      "schema": { "$ref": "#/entities/Coupon" },
+      "description": "Promotional discount coupons."
+    },
+    "/reviews/{reviewId}": {
+      "schema": { "$ref": "#/entities/Review" },
+      "description": "Moderated customer product reviews."
+    },
+    "/inventory/{productId}": {
+      "schema": { "$ref": "#/entities/InventoryRecord" },
+      "description": "SKU stock and reorder thresholds."
+    },
+    "/inventory_movements/{movementId}": {
+      "schema": { "$ref": "#/entities/InventoryMovement" },
+      "description": "Immutable stock movement history."
+    },
+    "/prescriptions/{prescriptionId}": {
+      "schema": { "$ref": "#/entities/Prescription" },
+      "description": "Private customer veterinary prescription records."
+    },
+    "/banners/{bannerId}": {
+      "schema": { "$ref": "#/entities/Banner" },
+      "description": "Announcement bar and promotional campaign banners."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/StoreSettings" },
+      "description": "Storefront global configuration (seed document: store)."
+    },
+    "/newsletter_subscribers/{subscriberId}": {
+      "schema": { "$ref": "#/entities/NewsletterSubscriber" },
+      "description": "Email newsletter subscribers."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLog" },
+      "description": "Immutable administrative and security audit trail."
+    },
+    "/notifications/{notificationId}": {
+      "schema": { "$ref": "#/entities/Notification" },
+      "description": "Customer and admin notification delivery records."
+    }
+  }
+}

@@ -1,0 +1,864 @@
+import {
+  addDoc,
+  collection,
+  deleteDoc,
+  doc,
+  getDoc,
+  getDocs,
+  limit,
+  orderBy,
+  query,
+  runTransaction,
+  serverTimestamp,
+  setDoc,
+  updateDoc,
+  where,
+  writeBatch,
+} from 'firebase/firestore';
+import {
+  DEFAULT_STORE_SETTINGS,
+  SEED_BANNERS,
+  SEED_BRANDS,
+  SEED_CATEGORIES,
+  SEED_COUPONS,
+  SEED_PRODUCTS,
+  SEED_REVIEWS,
+} from '../data/seedCatalog';
+import {
+  BOOTSTRAP_ADMIN_EMAIL,
+  OperationType,
+  db,
+  handleFirestoreError,
+} from '../firebase/client';
+import type {
+  AdminMember,
+  Banner,
+  Brand,
+  CartItem,
+  Category,
+  Coupon,
+  CustomerAddress,
+  InventoryMovement,
+  InventoryRecord,
+  Order,
+  OrderStatus,
+  Prescription,
+  PrescriptionStatus,
+  Product,
+  Review,
+  StaffRole,
+  StoreSettings,
+} from '../types/petdrop';
+
+export async function ensureUserDocument(user: {
+  uid: string;
+  email: string | null;
+  displayName: string | null;
+}) {
+  const ref = doc(db, 'users', user.uid);
+  try {
+    const snap = await getDoc(ref);
+    if (!snap.exists()) {
+      await setDoc(ref, {
+        uid: user.uid,
+        email: user.email || '',
+        display_name: user.displayName || user.email?.split('@')[0] || 'PetDrop Member',
+        preferred_emirate: 'Dubai',
+        locale: 'en',
+        marketing_opt_in: false,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `users/${user.uid}`);
+  }
+}
+
+export async function getStaffRoleForUser(uid: string, email: string | null): Promise<StaffRole | null> {
+  if (email && email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL) {
+    return 'SUPER_ADMIN';
+  }
+  try {
+    const snap = await getDoc(doc(db, 'admins', uid));
+    if (snap.exists() && snap.data().active === true) {
+      return snap.data().role as StaffRole;
+    }
+    return null;
+  } catch {
+    return null;
+  }
+}
+
+function stripUndefined<T extends Record<string, unknown>>(obj: T): Record<string, unknown> {
+  return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined));
+}
+
+export async function seedCatalogToFirestore(actorUid: string, actorEmail: string) {
+  try {
+    const batch = writeBatch(db);
+    for (const cat of SEED_CATEGORIES) {
+      const { id: catId, ...catData } = cat;
+      batch.set(doc(db, 'categories', catId), {
+        ...stripUndefined(catData),
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    }
+    for (const brand of SEED_BRANDS) {
+      const { id: brandId, ...brandData } = brand;
+      batch.set(doc(db, 'brands', brandId), {
+        ...stripUndefined(brandData),
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    }
+    for (const product of SEED_PRODUCTS) {
+      const { id: prodId, created_at: _c, updated_at: _u, ...prodData } = product;
+      batch.set(doc(db, 'products', prodId), {
+        ...stripUndefined(prodData),
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+      batch.set(doc(db, 'inventory', prodId), {
+        product_id: prodId,
+        sku: product.sku,
+        quantity_on_hand: product.stock,
+        reserved_quantity: 0,
+        reorder_threshold: 10,
+        supplier_name: 'PetDrop UAE Distribution',
+        updated_at: serverTimestamp(),
+      });
+    }
+    for (const banner of SEED_BANNERS) {
+      const { id: bannerId, ...bannerData } = banner;
+      batch.set(doc(db, 'banners', bannerId), {
+        ...stripUndefined(bannerData),
+        updated_at: serverTimestamp(),
+      });
+    }
+    for (const coupon of SEED_COUPONS) {
+      const { id: couponId, ...couponData } = coupon;
+      batch.set(doc(db, 'coupons', couponId), {
+        ...stripUndefined(couponData),
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    }
+    batch.set(doc(db, 'settings', 'store'), {
+      ...stripUndefined({ ...DEFAULT_STORE_SETTINGS }),
+      updated_at: serverTimestamp(),
+    });
+    batch.set(doc(db, 'audit_logs', `seed_${Date.now()}`), {
+      actor_uid: actorUid,
+      actor_email: actorEmail,
+      action: 'SEED_INITIAL_CATALOG',
+      resource_type: 'catalog',
+      resource_id: 'store',
+      details: 'Initialized default PetDrop catalog, UAE settings, brands, categories, and banners.',
+      created_at: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'catalog_seed');
+  }
+}
+
+export async function fetchStorefrontData(includeUnpublished = false) {
+  try {
+    const productsQuery = includeUnpublished
+      ? query(collection(db, 'products'))
+      : query(collection(db, 'products'), where('published', '==', true));
+    const [prodSnap, catSnap, brandSnap, bannerSnap, settingsSnap, reviewSnap] = await Promise.all([
+      getDocs(productsQuery),
+      getDocs(query(collection(db, 'categories'), where('active', '==', true))),
+      getDocs(query(collection(db, 'brands'), where('active', '==', true))),
+      getDocs(query(collection(db, 'banners'), where('active', '==', true))),
+      getDoc(doc(db, 'settings', 'store')),
+      getDocs(query(collection(db, 'reviews'), where('approved', '==', true), limit(30))),
+    ]);
+
+    const seedProductsById = new Map(SEED_PRODUCTS.map((sp) => [sp.id, sp]));
+    const seedCategoriesById = new Map(SEED_CATEGORIES.map((sc) => [sc.id, sc]));
+    const legacySharedPaths = new Set([
+      '/src/assets/images/cat_dog_food_bowl_1796172768122.jpg',
+      '/src/assets/images/pet_wellness_supplements_1796172768467.jpg',
+      '/src/assets/images/promo_vet_care_1796172770430.jpg',
+      '/src/assets/images/hero_pets_editorial_1796172768394.jpg',
+    ]);
+
+    const firestoreProducts = prodSnap.docs.map((d) => {
+      const raw = {
+        id: d.id,
+        ...(d.data() as Omit<Product, 'id'>),
+      };
+      const seedMatch = seedProductsById.get(raw.id);
+      if (seedMatch) {
+        const imgs = raw.images || [];
+        const hasOnlyLegacyOrPawBalmOld =
+          imgs.length === 0 ||
+          (raw.id === 'prod-botanica-paw-balm' &&
+            imgs.every((u) => u === '/src/assets/images/pet_care_grooming_1796172770162.jpg')) ||
+          (imgs.every((u) => legacySharedPaths.has(u)) &&
+            !seedMatch.images.every((u) => imgs.includes(u)));
+        if (hasOnlyLegacyOrPawBalmOld) {
+          return { ...raw, images: seedMatch.images };
+        }
+      }
+      return raw;
+    });
+
+    let products: Product[];
+    if (prodSnap.empty) {
+      products = SEED_PRODUCTS;
+    } else if (catSnap.empty || firestoreProducts.length < SEED_PRODUCTS.length) {
+      const mergedMap = new Map<string, Product>();
+      for (const sp of SEED_PRODUCTS) {
+        mergedMap.set(sp.id, sp);
+      }
+      for (const fp of firestoreProducts) {
+        mergedMap.set(fp.id, fp);
+      }
+      products = Array.from(mergedMap.values());
+    } else {
+      products = firestoreProducts;
+    }
+
+    const categories = catSnap.empty
+      ? SEED_CATEGORIES
+      : catSnap.docs
+          .map((d) => {
+            const raw = { id: d.id, ...(d.data() as Omit<Category, 'id'>) };
+            const seedCat = seedCategoriesById.get(raw.id);
+            if (seedCat && (!raw.image || legacySharedPaths.has(raw.image))) {
+              return { ...raw, image: seedCat.image };
+            }
+            return raw;
+          })
+          .sort((a, b) => a.display_order - b.display_order);
+
+    const brands = brandSnap.empty
+      ? SEED_BRANDS
+      : brandSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Brand, 'id'>) }));
+
+    const banners = bannerSnap.empty
+      ? SEED_BANNERS
+      : bannerSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Banner, 'id'>) }));
+
+    const settings: StoreSettings = settingsSnap.exists()
+      ? (settingsSnap.data() as StoreSettings)
+      : DEFAULT_STORE_SETTINGS;
+
+    const reviews = reviewSnap.empty
+      ? SEED_REVIEWS
+      : reviewSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Review, 'id'>) }));
+
+    return {
+      products,
+      categories,
+      brands,
+      banners,
+      settings,
+      reviews,
+      isFirestoreSeeded: !catSnap.empty && firestoreProducts.length >= SEED_PRODUCTS.length,
+    };
+  } catch (err) {
+    console.warn('Falling back to default storefront catalog while Firestore initializes:', err);
+    return {
+      products: SEED_PRODUCTS,
+      categories: SEED_CATEGORIES,
+      brands: SEED_BRANDS,
+      banners: SEED_BANNERS,
+      settings: DEFAULT_STORE_SETTINGS,
+      reviews: SEED_REVIEWS,
+      isFirestoreSeeded: false,
+    };
+  }
+}
+
+export async function saveUserCart(userId: string, items: CartItem[], couponCode?: string) {
+  const ref = doc(db, 'carts', userId);
+  try {
+    await setDoc(ref, {
+      user_id: userId,
+      items,
+      ...(couponCode ? { coupon_code: couponCode } : {}),
+      updated_at: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `carts/${userId}`);
+  }
+}
+
+export async function loadUserCart(userId: string): Promise<{ items: CartItem[]; coupon_code?: string } | null> {
+  try {
+    const snap = await getDoc(doc(db, 'carts', userId));
+    if (!snap.exists()) return null;
+    const data = snap.data();
+    return { items: (data.items || []) as CartItem[], coupon_code: data.coupon_code };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `carts/${userId}`);
+  }
+}
+
+export async function saveUserWishlist(userId: string, productIds: string[]) {
+  const ref = doc(db, 'wishlists', userId);
+  try {
+    await setDoc(ref, {
+      user_id: userId,
+      product_ids: productIds,
+      updated_at: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `wishlists/${userId}`);
+  }
+}
+
+export async function loadUserWishlist(userId: string): Promise<string[]> {
+  try {
+    const snap = await getDoc(doc(db, 'wishlists', userId));
+    if (!snap.exists()) return [];
+    return (snap.data().product_ids || []) as string[];
+  } catch (err) {
+    handleFirestoreError(err, OperationType.GET, `wishlists/${userId}`);
+  }
+}
+
+export async function listUserAddresses(userId: string): Promise<CustomerAddress[]> {
+  try {
+    const snap = await getDocs(query(collection(db, 'addresses'), where('user_id', '==', userId)));
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<CustomerAddress, 'id'>) }));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'addresses');
+  }
+}
+
+export async function saveAddress(
+  userId: string,
+  payload: Omit<CustomerAddress, 'id' | 'user_id'>,
+  existingId?: string,
+) {
+  const id = existingId || `addr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  const ref = doc(db, 'addresses', id);
+  try {
+    if (existingId) {
+      await updateDoc(ref, {
+        ...payload,
+        user_id: userId,
+        updated_at: serverTimestamp(),
+      });
+    } else {
+      await setDoc(ref, {
+        ...payload,
+        user_id: userId,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    }
+    return id;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `addresses/${id}`);
+  }
+}
+
+export async function deleteAddress(addressId: string) {
+  try {
+    await deleteDoc(doc(db, 'addresses', addressId));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `addresses/${addressId}`);
+  }
+}
+
+export async function placeTransactionalOrder(params: {
+  userId: string;
+  orderNumber: string;
+  idempotencyKey: string;
+  items: CartItem[];
+  customerSnapshot: { name: string; email: string; phone: string };
+  shippingAddressSnapshot: Omit<CustomerAddress, 'id' | 'user_id' | 'is_default'>;
+  deliveryMethod: 'standard' | 'express' | 'same_day';
+  paymentMethod: 'cod' | 'card_gateway';
+  subtotal: number;
+  discount: number;
+  couponCode?: string;
+  shippingFee: number;
+  tax: number;
+  total: number;
+  currency: string;
+  requiresPrescription: boolean;
+  prescriptionId?: string;
+  serverSignature: string;
+  intentId: string;
+}): Promise<string> {
+  const orderId = `ord_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const paymentId = `pay_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const orderRef = doc(db, 'orders', orderId);
+  const paymentRef = doc(db, 'payments', paymentId);
+
+  try {
+    await runTransaction(db, async (transaction) => {
+      // Read and validate product stock inside Firestore transaction
+      const productSnaps = await Promise.all(
+        params.items.map((item) => transaction.get(doc(db, 'products', item.product_id))),
+      );
+
+      productSnaps.forEach((snap, idx) => {
+        const item = params.items[idx];
+        if (snap.exists()) {
+          const currentStock = Number(snap.data().stock ?? 0);
+          if (currentStock < item.quantity) {
+            throw new Error(`Insufficient stock for ${item.name}. Available: ${currentStock}`);
+          }
+          transaction.update(snap.ref, {
+            stock: currentStock - item.quantity,
+            updated_at: serverTimestamp(),
+          });
+        }
+      });
+
+      const initialOrderStatus: OrderStatus =
+        params.paymentMethod === 'cod' ? 'Pending' : 'Awaiting Payment';
+
+      transaction.set(orderRef, {
+        order_number: params.orderNumber,
+        user_id: params.userId,
+        idempotency_key: params.idempotencyKey,
+        items: params.items,
+        customer_snapshot: params.customerSnapshot,
+        shipping_address_snapshot: params.shippingAddressSnapshot,
+        delivery_method: params.deliveryMethod,
+        payment_method: params.paymentMethod,
+        subtotal: params.subtotal,
+        discount: params.discount,
+        ...(params.couponCode ? { coupon_code: params.couponCode } : {}),
+        shipping_fee: params.shippingFee,
+        tax: params.tax,
+        total: params.total,
+        currency: params.currency,
+        payment_status: params.paymentMethod === 'cod' ? 'Pending' : 'Awaiting Payment',
+        order_status: initialOrderStatus,
+        prescription_status: params.requiresPrescription ? 'Under Review' : 'Not Required',
+        ...(params.prescriptionId ? { prescription_id: params.prescriptionId } : {}),
+        server_signature: params.serverSignature,
+        timeline: [
+          {
+            status: initialOrderStatus,
+            note:
+              params.paymentMethod === 'cod'
+                ? 'Order placed with Cash on Delivery.'
+                : 'Order created; awaiting payment gateway confirmation.',
+            timestamp: new Date().toISOString(),
+            actor: params.customerSnapshot.email,
+          },
+        ],
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+
+      transaction.set(paymentRef, {
+        order_id: orderId,
+        user_id: params.userId,
+        provider: params.paymentMethod === 'cod' ? 'cod' : 'uae_gateway_sandbox',
+        amount: params.total,
+        currency: params.currency,
+        status: params.paymentMethod === 'cod' ? 'Pending' : 'Awaiting Payment',
+        intent_id: params.intentId,
+        idempotency_key: params.idempotencyKey,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+
+      if (params.prescriptionId) {
+        transaction.update(doc(db, 'prescriptions', params.prescriptionId), {
+          order_id: orderId,
+          updated_at: serverTimestamp(),
+        });
+      }
+    });
+
+    // Clear persistent cart & record movement/notification asynchronously
+    await setDoc(doc(db, 'carts', params.userId), {
+      user_id: params.userId,
+      items: [],
+      updated_at: serverTimestamp(),
+    });
+
+    await addDoc(collection(db, 'notifications'), {
+      user_id: params.userId,
+      audience: 'customer',
+      title: `Order ${params.orderNumber} Received`,
+      message: `Thank you for ordering from PetDrop. Total: ${params.currency} ${params.total.toFixed(2)}.`,
+      channel: 'in_app',
+      status: 'sent',
+      created_at: serverTimestamp(),
+    });
+
+    return orderId;
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `orders/${orderId}`);
+  }
+}
+
+export async function listUserOrders(userId: string): Promise<Order[]> {
+  try {
+    const snap = await getDocs(
+      query(collection(db, 'orders'), where('user_id', '==', userId), orderBy('created_at', 'desc')),
+    );
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Order, 'id'>) }));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'orders');
+  }
+}
+
+export async function cancelCustomerOrder(order: Order) {
+  const ref = doc(db, 'orders', order.id);
+  try {
+    await runTransaction(db, async (transaction) => {
+      const snap = await transaction.get(ref);
+      if (!snap.exists()) throw new Error('Order not found.');
+      const current = snap.data() as Order;
+      if (!['Pending', 'Awaiting Payment'].includes(current.order_status)) {
+        throw new Error('Only pending orders may be cancelled.');
+      }
+
+      for (const item of current.items) {
+        const prodRef = doc(db, 'products', item.product_id);
+        const prodSnap = await transaction.get(prodRef);
+        if (prodSnap.exists()) {
+          transaction.update(prodRef, {
+            stock: Number(prodSnap.data().stock ?? 0) + item.quantity,
+            updated_at: serverTimestamp(),
+          });
+        }
+      }
+
+      transaction.update(ref, {
+        order_status: 'Cancelled',
+        timeline: [
+          ...(current.timeline || []),
+          {
+            status: 'Cancelled',
+            note: 'Cancelled by customer.',
+            timestamp: new Date().toISOString(),
+          },
+        ],
+        updated_at: serverTimestamp(),
+      });
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `orders/${order.id}`);
+  }
+}
+
+export async function createPrescriptionRecord(
+  rxId: string,
+  payload: Omit<Prescription, 'id' | 'created_at' | 'updated_at'>,
+) {
+  try {
+    await setDoc(doc(db, 'prescriptions', rxId), {
+      ...payload,
+      status: 'Uploaded',
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `prescriptions/${rxId}`);
+  }
+}
+
+export async function listUserPrescriptions(userId: string): Promise<Prescription[]> {
+  try {
+    const snap = await getDocs(
+      query(
+        collection(db, 'prescriptions'),
+        where('user_id', '==', userId),
+        orderBy('created_at', 'desc'),
+      ),
+    );
+    return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Prescription, 'id'>) }));
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'prescriptions');
+  }
+}
+
+export async function submitProductReview(payload: {
+  product_id: string;
+  user_id: string;
+  author_name: string;
+  rating: number;
+  title: string;
+  comment: string;
+}) {
+  const id = `rev_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+  try {
+    await setDoc(doc(db, 'reviews', id), {
+      ...payload,
+      verified_purchase: false,
+      approved: false,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `reviews/${id}`);
+  }
+}
+
+export async function subscribeNewsletter(email: string, source = 'footer') {
+  const clean = email.trim().toLowerCase();
+  const id = `sub_${clean.replace(/[^a-z0-9]/g, '_').slice(0, 80)}_${Date.now()}`;
+  try {
+    await setDoc(doc(db, 'newsletter_subscribers', id), {
+      email: clean,
+      source,
+      subscribed_at: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.CREATE, `newsletter_subscribers/${id}`);
+  }
+}
+
+// --- Admin Firestore Operations ---
+export async function adminFetchAllOperationalData() {
+  try {
+    const [
+      ordersSnap,
+      rxSnap,
+      usersSnap,
+      reviewsSnap,
+      couponsSnap,
+      invSnap,
+      movementsSnap,
+      adminsSnap,
+    ] = await Promise.all([
+      getDocs(query(collection(db, 'orders'), orderBy('created_at', 'desc'), limit(100))),
+      getDocs(query(collection(db, 'prescriptions'), orderBy('created_at', 'desc'), limit(100))),
+      getDocs(query(collection(db, 'users'), limit(100))),
+      getDocs(query(collection(db, 'reviews'), limit(100))),
+      getDocs(query(collection(db, 'coupons'), limit(50))),
+      getDocs(query(collection(db, 'inventory'), limit(100))),
+      getDocs(query(collection(db, 'inventory_movements'), orderBy('created_at', 'desc'), limit(50))),
+      getDocs(query(collection(db, 'admins'), limit(50))),
+    ]);
+
+    return {
+      orders: ordersSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Order, 'id'>) })),
+      prescriptions: rxSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Prescription, 'id'>) })),
+      customers: usersSnap.docs.map((d) => ({ id: d.id, ...d.data() })) as {
+        id: string;
+        uid: string;
+        email: string;
+        display_name: string;
+        preferred_emirate?: string;
+      }[],
+      reviews: reviewsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Review, 'id'>) })),
+      coupons: couponsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Coupon, 'id'>) })),
+      inventory: invSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<InventoryRecord, 'id'>) })),
+      movements: movementsSnap.docs.map((d) => ({
+        id: d.id,
+        ...(d.data() as Omit<InventoryMovement, 'id'>),
+      })),
+      staff: adminsSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<AdminMember, 'id'>) })),
+    };
+  } catch (err) {
+    handleFirestoreError(err, OperationType.LIST, 'admin_dashboard');
+  }
+}
+
+export async function adminUpsertProduct(product: Product, isNew: boolean) {
+  const ref = doc(db, 'products', product.id);
+  const { created_at: _c, updated_at: _u, id: _id, ...rawRest } = product;
+  const cleanRest = stripUndefined(rawRest);
+  try {
+    if (isNew) {
+      await setDoc(ref, {
+        ...cleanRest,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    } else {
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        await setDoc(ref, {
+          ...cleanRest,
+          created_at: serverTimestamp(),
+          updated_at: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(ref, {
+          ...cleanRest,
+          updated_at: serverTimestamp(),
+        });
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `products/${product.id}`);
+  }
+}
+
+export async function adminUpdateOrderStatus(
+  order: Order,
+  newStatus: OrderStatus,
+  paymentStatus: Order['payment_status'],
+  actorEmail: string,
+) {
+  try {
+    await updateDoc(doc(db, 'orders', order.id), {
+      order_status: newStatus,
+      payment_status: paymentStatus,
+      timeline: [
+        ...(order.timeline || []),
+        {
+          status: newStatus,
+          note: `Updated to ${newStatus} (Payment: ${paymentStatus}) by staff.`,
+          timestamp: new Date().toISOString(),
+          actor: actorEmail,
+        },
+      ],
+      updated_at: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `orders/${order.id}`);
+  }
+}
+
+export async function adminReviewPrescription(
+  rxId: string,
+  status: Exclude<PrescriptionStatus, 'Not Required'>,
+  reviewNotes: string,
+  reviewerUid: string,
+) {
+  try {
+    await updateDoc(doc(db, 'prescriptions', rxId), {
+      status,
+      review_notes: reviewNotes,
+      reviewed_by: reviewerUid,
+      updated_at: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `prescriptions/${rxId}`);
+  }
+}
+
+export async function adminAdjustStock(
+  productId: string,
+  sku: string,
+  newStock: number,
+  delta: number,
+  reason: InventoryMovement['reason'],
+  actorUid: string,
+  note: string,
+) {
+  try {
+    const batch = writeBatch(db);
+    batch.update(doc(db, 'products', productId), {
+      stock: Math.max(0, newStock),
+      updated_at: serverTimestamp(),
+    });
+    batch.set(
+      doc(db, 'inventory', productId),
+      {
+        product_id: productId,
+        sku,
+        quantity_on_hand: Math.max(0, newStock),
+        reserved_quantity: 0,
+        reorder_threshold: 10,
+        supplier_name: 'PetDrop UAE Distribution',
+        updated_at: serverTimestamp(),
+      },
+      { merge: true },
+    );
+    batch.set(doc(db, 'inventory_movements', `mov_${Date.now()}`), {
+      product_id: productId,
+      sku,
+      delta,
+      reason,
+      actor_uid: actorUid,
+      note,
+      created_at: serverTimestamp(),
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `inventory/${productId}`);
+  }
+}
+
+export async function adminSaveStoreSettings(settings: StoreSettings) {
+  try {
+    await setDoc(doc(db, 'settings', 'store'), {
+      ...settings,
+      updated_at: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'settings/store');
+  }
+}
+
+export async function adminModerateReview(reviewId: string, approved: boolean) {
+  try {
+    await updateDoc(doc(db, 'reviews', reviewId), {
+      approved,
+      updated_at: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `reviews/${reviewId}`);
+  }
+}
+
+export async function adminUpsertCoupon(coupon: Coupon, isNew: boolean) {
+  const ref = doc(db, 'coupons', coupon.id);
+  const { id: _id, ...rawRest } = coupon;
+  const cleanRest = stripUndefined(rawRest);
+  try {
+    if (isNew) {
+      await setDoc(ref, {
+        ...cleanRest,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        ...cleanRest,
+        updated_at: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `coupons/${coupon.id}`);
+  }
+}
+
+export async function adminUpsertCategory(cat: Category, isNew: boolean) {
+  const ref = doc(db, 'categories', cat.id);
+  const { id: _id, ...rawRest } = cat;
+  const cleanRest = stripUndefined(rawRest);
+  try {
+    if (isNew) {
+      await setDoc(ref, {
+        ...cleanRest,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    } else {
+      await updateDoc(ref, {
+        ...cleanRest,
+        updated_at: serverTimestamp(),
+      });
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `categories/${cat.id}`);
+  }
+}
+
+export async function adminUpsertStaffMember(member: AdminMember) {
+  try {
+    await setDoc(doc(db, 'admins', member.uid), {
+      uid: member.uid,
+      email: member.email,
+      role: member.role,
+      active: member.active,
+      created_at: serverTimestamp(),
+      updated_at: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `admins/${member.uid}`);
+  }
+}

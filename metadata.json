@@ -1,0 +1,8 @@
+{
+  "name": "PetDrop",
+  "description": "PetDrop (petdrop.ae) — Premium UAE pet food, veterinary wellness, and accessories e-commerce platform.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

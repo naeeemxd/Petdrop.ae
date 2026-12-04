@@ -1,12 +1,11 @@
-import React, { useRef, useState } from 'react';
-import { ImagePlus, Link2, Star, Trash2, Upload } from 'lucide-react';
+import React, { useId, useState } from 'react';
+import { AlertCircle, ImagePlus, Link2, Star, Trash2, Upload } from 'lucide-react';
 import { HERO_MEDIA } from '../../data/seedCatalog';
 import { uploadProductImage } from '../../services/apiClient';
+import { prepareImageForUpload } from '../../utils/imageUpload';
 import { SafeImage } from '../common/SafeImage';
 
 const MAX_IMAGES = 10;
-const MAX_FILE_BYTES = 5 * 1024 * 1024;
-const ALLOWED_MIMES = new Set(['image/jpeg', 'image/png', 'image/webp', 'image/avif']);
 
 const STUDIO_PRESETS = [
   { label: 'Salmon Dog Food', url: HERO_MEDIA.salmonDogFood },
@@ -43,34 +42,31 @@ function isSafeImageUrl(raw: string): boolean {
   }
 }
 
-function readFileAsDataUrl(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => resolve(String(reader.result || ''));
-    reader.onerror = () => reject(new Error(`Failed to read ${file.name}.`));
-    reader.readAsDataURL(file);
-  });
-}
-
 export function ProductImageManager({
   images,
   onChange,
   onNotify,
 }: ProductImageManagerProps) {
-  const fileInputRef = useRef<HTMLInputElement | null>(null);
+  const fileInputId = useId();
   const [urlInput, setUrlInput] = useState('');
   const [uploading, setUploading] = useState(false);
+  const [localError, setLocalError] = useState<string | null>(null);
 
-  const appendImage = (url: string) => {
+  const appendImage = (url: string, sourceLabel = 'Image added to product.') => {
+    setLocalError(null);
     if (images.length >= MAX_IMAGES) {
-      onNotify(`Maximum of ${MAX_IMAGES} images per product reached.`, 'error');
-      return;
+      const msg = `Maximum of ${MAX_IMAGES} images per product reached.`;
+      setLocalError(msg);
+      onNotify(msg, 'error');
+      return false;
     }
     if (images.includes(url)) {
       onNotify('This image is already attached to the product.', 'info');
-      return;
+      return false;
     }
     onChange([...images, url]);
+    onNotify(sourceLabel);
+    return true;
   };
 
   const handleFilesSelected = async (e: React.ChangeEvent<HTMLInputElement>) => {
@@ -80,31 +76,28 @@ export function ProductImageManager({
     const files = Array.from(fileList);
     const remainingSlots = MAX_IMAGES - images.length;
     if (remainingSlots <= 0) {
-      onNotify(`Maximum of ${MAX_IMAGES} images per product reached.`, 'error');
+      const msg = `Maximum of ${MAX_IMAGES} images per product reached.`;
+      setLocalError(msg);
+      onNotify(msg, 'error');
       e.target.value = '';
       return;
     }
 
     setUploading(true);
+    setLocalError(null);
     const uploadedUrls: string[] = [];
+    const errors: string[] = [];
 
     try {
       for (const file of files.slice(0, remainingSlots)) {
-        if (!ALLOWED_MIMES.has(file.type.toLowerCase())) {
-          onNotify(`${file.name}: only JPG, PNG, WebP, or AVIF images are allowed.`, 'error');
-          continue;
+        try {
+          const prepared = await prepareImageForUpload(file);
+          const result = await uploadProductImage(prepared);
+          uploadedUrls.push(result.url);
+        } catch (fileErr) {
+          const msg = fileErr instanceof Error ? fileErr.message : `${file.name}: upload failed.`;
+          errors.push(msg);
         }
-        if (file.size <= 0 || file.size > MAX_FILE_BYTES) {
-          onNotify(`${file.name}: image must be 5 MB or smaller.`, 'error');
-          continue;
-        }
-        const contentBase64 = await readFileAsDataUrl(file);
-        const result = await uploadProductImage({
-          file_name: file.name,
-          file_mime: file.type,
-          content_base64: contentBase64,
-        });
-        uploadedUrls.push(result.url);
       }
 
       if (uploadedUrls.length > 0) {
@@ -115,8 +108,12 @@ export function ProductImageManager({
             : `${uploadedUrls.length} product images uploaded.`,
         );
       }
-    } catch (err) {
-      onNotify(err instanceof Error ? err.message : 'Image upload failed.', 'error');
+
+      if (errors.length > 0) {
+        const combined = errors.join(' ');
+        setLocalError(combined);
+        onNotify(combined, 'error');
+      }
     } finally {
       setUploading(false);
       e.target.value = '';
@@ -126,11 +123,14 @@ export function ProductImageManager({
   const handleAddUrl = () => {
     const clean = urlInput.trim();
     if (!isSafeImageUrl(clean)) {
-      onNotify('Enter a valid http(s):// image URL or root-relative / path.', 'error');
+      const msg = 'Enter a valid http(s):// image URL or root-relative / path.';
+      setLocalError(msg);
+      onNotify(msg, 'error');
       return;
     }
-    appendImage(clean);
-    setUrlInput('');
+    if (appendImage(clean, 'Image URL added to product.')) {
+      setUrlInput('');
+    }
   };
 
   const handleSetPrimary = (index: number) => {
@@ -138,11 +138,15 @@ export function ProductImageManager({
     const chosen = images[index];
     const next = [chosen, ...images.filter((_, i) => i !== index)];
     onChange(next);
+    onNotify('Primary product photo updated.', 'info');
   };
 
   const handleRemove = (index: number) => {
     onChange(images.filter((_, i) => i !== index));
+    onNotify('Product image removed.', 'info');
   };
+
+  const uploadDisabled = uploading || images.length >= MAX_IMAGES;
 
   return (
     <div className="rounded-xl border border-[#E5E9E3] bg-[#F6F3E9]/60 p-4 space-y-4">
@@ -155,25 +159,36 @@ export function ProductImageManager({
           </span>
         </div>
         <div className="flex items-center gap-2">
-          <input
-            ref={fileInputRef}
-            type="file"
-            multiple
-            accept="image/jpeg,image/png,image/webp,image/avif"
-            onChange={(e) => void handleFilesSelected(e)}
-            className="hidden"
-          />
-          <button
-            type="button"
-            disabled={uploading || images.length >= MAX_IMAGES}
-            onClick={() => fileInputRef.current?.click()}
-            className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#285943] text-white text-xs font-semibold hover:bg-[#1E4433] disabled:opacity-50"
+          <label
+            htmlFor={fileInputId}
+            className={`inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#285943] text-white text-xs font-semibold hover:bg-[#1E4433] transition-colors ${
+              uploadDisabled ? 'opacity-50 pointer-events-none' : 'cursor-pointer'
+            }`}
           >
+            <input
+              id={fileInputId}
+              type="file"
+              multiple
+              disabled={uploadDisabled}
+              accept="image/*,.heic,.heif,.jpg,.jpeg,.png,.webp,.avif"
+              onChange={(e) => void handleFilesSelected(e)}
+              className="sr-only"
+            />
             <Upload className="w-3.5 h-3.5" />
-            {uploading ? 'Uploading...' : 'Upload Image File'}
-          </button>
+            {uploading ? 'Optimizing & Uploading...' : 'Upload Image File'}
+          </label>
         </div>
       </div>
+
+      {localError && (
+        <div
+          role="alert"
+          className="flex items-start gap-2 rounded-lg border border-red-200 bg-red-50 px-3 py-2 text-xs text-red-800"
+        >
+          <AlertCircle className="w-4 h-4 shrink-0 mt-0.5 text-red-600" />
+          <span>{localError}</span>
+        </div>
+      )}
 
       {/* Image Gallery Preview */}
       {images.length > 0 ? (
@@ -218,7 +233,7 @@ export function ProductImageManager({
         </div>
       ) : (
         <p className="text-xs text-[#8A928C]">
-          No custom photos added yet. Upload JPG/PNG/WebP/AVIF files (max 5 MB), paste an image URL, or pick a studio preset below.
+          No custom photos added yet. Upload JPG, PNG, WebP, AVIF, or iPhone HEIC photos (auto-compressed), paste an image URL, or pick a studio preset below.
         </p>
       )}
 

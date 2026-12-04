@@ -1,14 +1,62 @@
 import { auth } from '../firebase/client';
 
-async function getAuthHeaders(): Promise<Record<string, string>> {
+async function getAuthHeaders(forceRefresh = false): Promise<Record<string, string>> {
   const headers: Record<string, string> = {
     'Content-Type': 'application/json',
   };
+  const authWithReady = auth as typeof auth & { authStateReady?: () => Promise<void> };
+  if (typeof authWithReady.authStateReady === 'function') {
+    await authWithReady.authStateReady();
+  }
   if (auth.currentUser) {
-    const token = await auth.currentUser.getIdToken();
+    const token = await auth.currentUser.getIdToken(forceRefresh);
     headers.Authorization = `Bearer ${token}`;
   }
   return headers;
+}
+
+async function safeParseJson(res: Response): Promise<Record<string, unknown> | null> {
+  const text = await res.text();
+  if (!text) return null;
+  try {
+    return JSON.parse(text) as Record<string, unknown>;
+  } catch {
+    return {
+      error: `http_${res.status}`,
+      message:
+        res.status === 413
+          ? 'Uploaded file payload was too large for the server.'
+          : `Server returned an unexpected response (HTTP ${res.status}).`,
+    };
+  }
+}
+
+async function fetchJsonWithAuth<T>(
+  url: string,
+  init: Omit<RequestInit, 'headers'>,
+  fallbackError: string,
+  requireAuth = true,
+): Promise<T> {
+  let headers = await getAuthHeaders(false);
+  if (requireAuth && !headers.Authorization) {
+    throw new Error('Please sign in again before uploading or submitting this action.');
+  }
+
+  let res = await fetch(url, { ...init, headers });
+  if (res.status === 401 && auth.currentUser) {
+    headers = await getAuthHeaders(true);
+    res = await fetch(url, { ...init, headers });
+  }
+
+  const data = await safeParseJson(res);
+  if (!res.ok) {
+    const msg =
+      (typeof data?.message === 'string' && data.message) ||
+      (typeof data?.error === 'string' && data.error) ||
+      `${fallbackError} (HTTP ${res.status})`;
+    throw new Error(msg);
+  }
+  return (data ?? {}) as T;
 }
 
 export interface CheckoutValidationRequest {
@@ -53,17 +101,14 @@ export interface CheckoutValidationResponse {
 export async function validateCheckoutOnServer(
   payload: CheckoutValidationRequest,
 ): Promise<CheckoutValidationResponse> {
-  const headers = await getAuthHeaders();
-  const res = await fetch('/api/v1/checkout/validate/', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.message || data.error || 'Checkout validation failed.');
-  }
-  return data;
+  return fetchJsonWithAuth<CheckoutValidationResponse>(
+    '/api/v1/checkout/validate/',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    'Checkout validation failed.',
+  );
 }
 
 export async function createPaymentIntentOnServer(payload: {
@@ -73,17 +118,7 @@ export async function createPaymentIntentOnServer(payload: {
   provider: 'cod' | 'uae_gateway_sandbox';
   idempotency_key: string;
 }) {
-  const headers = await getAuthHeaders();
-  const res = await fetch('/api/v1/payments/create/', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.message || data.error || 'Failed to create payment intent.');
-  }
-  return data as {
+  return fetchJsonWithAuth<{
     intent_id: string;
     order_id: string;
     provider: string;
@@ -91,7 +126,14 @@ export async function createPaymentIntentOnServer(payload: {
     currency: string;
     status: string;
     sandbox_mode: boolean;
-  };
+  }>(
+    '/api/v1/payments/create/',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    'Failed to create payment intent.',
+  );
 }
 
 export async function uploadPrescriptionToPrivateStorage(payload: {
@@ -99,35 +141,30 @@ export async function uploadPrescriptionToPrivateStorage(payload: {
   file_mime: string;
   content_base64: string;
 }) {
-  const headers = await getAuthHeaders();
-  const res = await fetch('/api/v1/prescriptions/upload/', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.message || data.error || 'Prescription upload failed.');
-  }
-  return data as {
+  return fetchJsonWithAuth<{
     id: string;
     file_name: string;
     file_mime: string;
     file_size_bytes: number;
     private_storage_ref: string;
-  };
+  }>(
+    '/api/v1/prescriptions/upload/',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    'Prescription upload failed.',
+  );
 }
 
 export async function getPrescriptionSignedUrl(rxId: string): Promise<string> {
-  const headers = await getAuthHeaders();
-  const res = await fetch(`/api/v1/prescriptions/${encodeURIComponent(rxId)}/signed-url/`, {
-    method: 'GET',
-    headers,
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.message || data.error || 'Could not retrieve signed document URL.');
-  }
+  const data = await fetchJsonWithAuth<{ signed_url: string }>(
+    `/api/v1/prescriptions/${encodeURIComponent(rxId)}/signed-url/`,
+    {
+      method: 'GET',
+    },
+    'Could not retrieve signed document URL.',
+  );
   return data.signed_url;
 }
 
@@ -136,22 +173,19 @@ export async function uploadProductImage(payload: {
   file_mime: string;
   content_base64: string;
 }) {
-  const headers = await getAuthHeaders();
-  const res = await fetch('/api/v1/admin/products/upload-image/', {
-    method: 'POST',
-    headers,
-    body: JSON.stringify(payload),
-  });
-  const data = await res.json();
-  if (!res.ok) {
-    throw new Error(data.message || data.error || 'Product image upload failed.');
-  }
-  return data as {
+  return fetchJsonWithAuth<{
     url: string;
     file_name: string;
     file_mime: string;
     file_size_bytes: number;
-  };
+  }>(
+    '/api/v1/admin/products/upload-image/',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    'Product image upload failed.',
+  );
 }
 
 export async function syncAdminProductToServer(product: unknown) {
@@ -167,17 +201,128 @@ export async function syncAdminProductToServer(product: unknown) {
   }
 }
 
+export async function deleteAdminProductOnServer(productId: string) {
+  try {
+    const headers = await getAuthHeaders();
+    await fetch('/api/v1/admin/catalog/delete/', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ product_id: productId }),
+    });
+  } catch {
+    // Best-effort sync for deleted products in the current server process
+  }
+}
+
+export interface NotificationOrderSummary {
+  order_number: string;
+  customer_name: string;
+  customer_email: string;
+  customer_phone: string;
+  delivery_method: string;
+  payment_method: string;
+  payment_status: string;
+  shipping_address: {
+    emirate?: string;
+    city?: string;
+    area?: string;
+    street?: string;
+    building?: string;
+    apartment?: string;
+    delivery_instructions?: string;
+  };
+  items: {
+    name: string;
+    variant_label?: string;
+    sku?: string;
+    quantity: number;
+    unit_price: number;
+    line_total: number;
+  }[];
+  subtotal: number;
+  discount: number;
+  coupon_code?: string;
+  shipping_fee: number;
+  tax: number;
+  total: number;
+  currency: string;
+  requires_prescription?: boolean;
+  prescription_id?: string;
+}
+
 export async function dispatchNotificationEmail(payload: {
   recipient_email?: string;
   subject: string;
   event_type: string;
+  order?: NotificationOrderSummary;
 }) {
-  const headers = await getAuthHeaders();
-  const res = await fetch('/api/v1/notifications/dispatch/', {
+  try {
+    const headers = await getAuthHeaders();
+    const res = await fetch('/api/v1/notifications/dispatch/', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify(payload),
+    });
+    if (!res.ok) return null;
+    return safeParseJson(res);
+  } catch {
+    return null;
+  }
+}
+
+export interface ReverseGeocodedAddress {
+  found: boolean;
+  resolved_by: 'google_geocoding' | 'coordinates_fallback';
+  place_id?: string;
+  country: string;
+  emirate: string;
+  city: string;
+  area: string;
+  street: string;
+  building: string;
+  postal_code: string;
+  formatted_address: string;
+  lat: number;
+  lng: number;
+}
+
+export async function reverseGeocodeCoordinates(
+  lat: number,
+  lng: number,
+): Promise<ReverseGeocodedAddress> {
+  let headers = await getAuthHeaders(false);
+  if (!headers.Authorization) {
+    throw new Error('Please sign in again before resolving your location.');
+  }
+
+  let res = await fetch('/api/v1/maps/reverse-geocode/', {
     method: 'POST',
     headers,
-    body: JSON.stringify(payload),
+    body: JSON.stringify({ lat, lng }),
   });
-  if (!res.ok) return null;
-  return res.json();
+
+  if (res.status === 401 && auth.currentUser) {
+    headers = await getAuthHeaders(true);
+    res = await fetch('/api/v1/maps/reverse-geocode/', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ lat, lng }),
+    });
+  }
+
+  const data = await safeParseJson(res);
+  if (res.status === 429 || data?.error === 'RESOURCE_EXHAUSTED' || data?.quotaExceeded === true) {
+    window.dispatchEvent(new CustomEvent('gmp-quota-exceeded'));
+    throw new Error('Location lookup quota reached. Please enter your street details manually.');
+  }
+
+  if (!res.ok) {
+    const msg =
+      (typeof data?.message === 'string' && data.message) ||
+      (typeof data?.error === 'string' && data.error) ||
+      `Could not resolve address from coordinates (HTTP ${res.status}).`;
+    throw new Error(msg);
+  }
+
+  return data as unknown as ReverseGeocodedAddress;
 }

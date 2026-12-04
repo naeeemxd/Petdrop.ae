@@ -1,5 +1,5 @@
 import React, { useMemo, useState } from 'react';
-import { Link, Outlet, useNavigate } from 'react-router-dom';
+import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom';
 import {
   ArrowRight,
   ChevronDown,
@@ -20,8 +20,28 @@ import { subscribeNewsletter } from '../../services/firestoreService';
 import { PetDropLogo } from '../common/PetDropLogo';
 import { SafeImage } from '../common/SafeImage';
 
+function buildWhatsAppUrl(phone: string, message?: string): string {
+  const digits = phone.replace(/\D/g, '') || '971553679851';
+  const text = message || 'Hi PetDrop UAE! I need help with pet essentials.';
+  return `https://wa.me/${digits}?text=${encodeURIComponent(text)}`;
+}
+
+function WhatsAppIcon({ className = 'w-4 h-4' }: { className?: string }) {
+  return (
+    <svg
+      viewBox="0 0 24 24"
+      fill="currentColor"
+      aria-hidden="true"
+      className={className}
+    >
+      <path d="M12.04 2C6.58 2 2.13 6.45 2.13 11.91c0 1.75.46 3.45 1.32 4.95L2.05 22l5.25-1.38c1.45.79 3.08 1.21 4.74 1.21 5.46 0 9.91-4.45 9.91-9.91S17.5 2 12.04 2zm5.79 14.01c-.24.68-1.42 1.3-1.97 1.38-.5.07-1.14.1-1.84-.12-.42-.14-.97-.32-1.67-.62-2.94-1.27-4.86-4.24-5.01-4.44-.15-.2-1.2-1.6-1.2-3.05 0-1.45.76-2.16 1.03-2.46.27-.3.59-.37.78-.37h.56c.18 0 .42-.07.66.5.24.59.83 2.04.91 2.19.07.15.12.32.02.52-.1.2-.15.32-.3.5-.15.17-.31.38-.44.51-.15.15-.3.31-.13.61.17.3.77 1.27 1.65 2.06 1.13 1.01 2.09 1.32 2.39 1.47.3.15.47.12.64-.07.17-.2.74-.86.94-1.16.2-.3.4-.25.67-.15.27.1 1.72.81 2.01.96.3.15.49.22.57.34.07.13.07.72-.17 1.4z" />
+    </svg>
+  );
+}
+
 export function StoreLayout() {
   const navigate = useNavigate();
+  const location = useLocation();
   const {
     user,
     staffRole,
@@ -47,7 +67,6 @@ export function StoreLayout() {
     formatPrice,
     rtlMode,
     setRtlMode,
-    toasts,
     pushToast,
   } = useStore();
 
@@ -109,6 +128,8 @@ export function StoreLayout() {
     Math.round((cartSubtotal / Math.max(1, settings.free_shipping_threshold)) * 100),
   );
   const remainingForFreeShipping = Math.max(0, settings.free_shipping_threshold - cartSubtotal);
+  const whatsappNumber = settings.support_phone || '+971 55 367 9851';
+  const whatsappHref = buildWhatsAppUrl(whatsappNumber);
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F3E9] text-[#303A34]">
@@ -429,11 +450,6 @@ export function StoreLayout() {
               <Link to="/shop?category=cat-medicines" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-medium hover:text-[#285943]">Veterinary Medicines</Link>
               <Link to="/shop?offers=true" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-medium hover:text-[#285943]">Offers</Link>
               <Link to="/account" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-medium hover:text-[#285943]">Customer Account</Link>
-              {staffRole && (
-                <Link to="/admin" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-semibold text-[#285943]">
-                  Admin Dashboard
-                </Link>
-              )}
             </motion.div>
           )}
         </AnimatePresence>
@@ -441,7 +457,14 @@ export function StoreLayout() {
 
       {/* Main Content */}
       <main className="flex-1">
-        <Outlet />
+        <motion.div
+          key={location.pathname}
+          initial={{ opacity: 0.01, y: 14 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.32, ease: [0.16, 1, 0.3, 1] }}
+        >
+          <Outlet />
+        </motion.div>
       </main>
 
       {/* Footer */}
@@ -452,9 +475,37 @@ export function StoreLayout() {
             <p className="text-sm text-[#F6F3E9]/80 leading-relaxed max-w-sm">
               {settings.tagline} Authentic pet nutrition, clinical wellness, and everyday care delivered across the UAE.
             </p>
-            <div className="text-xs text-[#F6F3E9]/70 space-y-1">
-              <p>Support: {settings.support_email} · {settings.support_phone}</p>
-              <p>Domain: https://{settings.domain}</p>
+            <div className="space-y-3 pt-1">
+              <a
+                href={whatsappHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="group inline-flex items-center gap-3 px-4 py-2.5 rounded-xl bg-[#25D366]/15 border border-[#25D366]/35 hover:bg-[#25D366]/25 hover:border-[#25D366]/60 transition-all duration-200"
+              >
+                <span className="w-8 h-8 rounded-lg bg-[#25D366] text-white flex items-center justify-center shrink-0 transition-transform duration-200 group-hover:scale-105">
+                  <WhatsAppIcon className="w-4 h-4" />
+                </span>
+                <span className="min-w-0">
+                  <span className="block text-[11px] font-semibold text-[#A8C99A]">
+                    Chat on WhatsApp
+                  </span>
+                  <span className="block text-sm font-bold text-white tabular-nums">
+                    {whatsappNumber}
+                  </span>
+                </span>
+              </a>
+              <div className="text-xs text-[#F6F3E9]/70 space-y-1">
+                <p>
+                  Email:{' '}
+                  <a
+                    href={`mailto:${settings.support_email}`}
+                    className="hover:text-white underline underline-offset-2"
+                  >
+                    {settings.support_email}
+                  </a>
+                </p>
+                <p>Domain: https://{settings.domain}</p>
+              </div>
             </div>
           </div>
 
@@ -801,30 +852,24 @@ export function StoreLayout() {
         )}
       </AnimatePresence>
 
-      {/* Toast Notifications */}
-      <div className="fixed bottom-4 right-4 z-50 space-y-2 max-w-sm pointer-events-none">
-        <AnimatePresence>
-          {toasts.map((t) => (
-            <motion.div
-              key={t.id}
-              role="status"
-              initial={{ opacity: 0, y: 12, scale: 0.96 }}
-              animate={{ opacity: 1, y: 0, scale: 1 }}
-              exit={{ opacity: 0, y: 8, scale: 0.96 }}
-              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-              className={`pointer-events-auto px-4 py-3 rounded-xl text-sm font-medium shadow-lg border ${
-                t.tone === 'error'
-                  ? 'bg-red-50 text-red-900 border-red-200'
-                  : t.tone === 'info'
-                    ? 'bg-white text-[#303A34] border-[#E5E9E3]'
-                    : 'bg-[#285943] text-white border-[#1E4433]'
-              }`}
-            >
-              {t.text}
-            </motion.div>
-          ))}
-        </AnimatePresence>
-      </div>
+      {/* Floating WhatsApp Chat Action */}
+      <motion.a
+        href={whatsappHref}
+        target="_blank"
+        rel="noopener noreferrer"
+        aria-label={`Chat with PetDrop on WhatsApp (${whatsappNumber})`}
+        whileHover={{ y: -2 }}
+        whileTap={{ scale: 0.96 }}
+        className="fixed bottom-4 left-4 z-40 inline-flex items-center gap-2.5 pl-2.5 pr-3.5 py-2 rounded-full bg-[#285943] text-white border border-[#A8C99A]/40 shadow-[0_12px_28px_-10px_rgba(30,68,51,0.55)] hover:bg-[#1E4433] transition-colors"
+      >
+        <span className="w-8 h-8 rounded-full bg-[#25D366] text-white flex items-center justify-center shrink-0">
+          <WhatsAppIcon className="w-4 h-4" />
+        </span>
+        <span className="hidden sm:block text-left leading-tight">
+          <span className="block text-[11px] font-medium text-[#A8C99A]">WhatsApp Chat</span>
+          <span className="block text-xs font-bold tabular-nums">{whatsappNumber}</span>
+        </span>
+      </motion.a>
     </div>
   );
 }

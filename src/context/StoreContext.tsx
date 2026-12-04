@@ -80,6 +80,7 @@ interface StoreContextValue {
   setRtlMode: (rtl: boolean) => void;
   toasts: ToastMessage[];
   pushToast: (text: string, tone?: ToastMessage['tone']) => void;
+  dismissToast: (id: string) => void;
 }
 
 const StoreContext = createContext<StoreContextValue | null>(null);
@@ -108,12 +109,16 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
   const [rtlMode, setRtlMode] = useState(false);
   const [toasts, setToasts] = useState<ToastMessage[]>([]);
 
+  const dismissToast = (id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  };
+
   const pushToast = (text: string, tone: ToastMessage['tone'] = 'success') => {
     const id = `${Date.now()}_${Math.random().toString(36).slice(2, 6)}`;
-    setToasts((prev) => [...prev, { id, text, tone }]);
+    setToasts((prev) => [...prev.slice(-3), { id, text, tone }]);
     setTimeout(() => {
       setToasts((prev) => prev.filter((t) => t.id !== id));
-    }, 3800);
+    }, tone === 'error' ? 5500 : 4200);
   };
 
   useEffect(() => {
@@ -309,7 +314,10 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       settings,
       isFirestoreSeeded: Boolean(catalogData?.isFirestoreSeeded),
       catalogLoading,
-      refetchCatalog: () => void refetchCatalog(),
+      refetchCatalog: () => {
+        void queryClient.invalidateQueries({ queryKey: ['storefront-catalog'] });
+        void refetchCatalog();
+      },
       cart,
       cartCount: cart.reduce((sum, i) => sum + i.quantity, 0),
       cartSubtotal: cart.reduce((sum, i) => sum + i.unit_price * i.quantity, 0),
@@ -330,6 +338,7 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       setRtlMode,
       toasts,
       pushToast,
+      dismissToast,
     }),
     [
       user,

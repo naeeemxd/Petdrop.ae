@@ -267,6 +267,8 @@
       "properties": {
         "user_id": { "type": "string", "minLength": 1, "maxLength": 128 },
         "order_id": { "type": "string", "maxLength": 128 },
+        "product_id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "product_name": { "type": "string", "minLength": 1, "maxLength": 200 },
         "pet_name": { "type": "string", "minLength": 1, "maxLength": 80 },
         "pet_species": { "type": "string", "enum": ["dog", "cat", "other"] },
         "clinic_name": { "type": "string", "maxLength": 140 },
@@ -366,6 +368,36 @@
         "created_at": { "type": "string", "format": "date-time" }
       },
       "required": ["audience", "title", "message", "channel", "status", "created_at"]
+    },
+    "MediaAsset": {
+      "title": "MediaAsset",
+      "description": "Compressed product and category image uploaded by staff.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "file_name": { "type": "string", "maxLength": 180 },
+        "file_mime": { "type": "string", "enum": ["image/jpeg", "image/png", "image/webp", "image/avif"] },
+        "content_base64": { "type": "string", "maxLength": 960000 },
+        "uploaded_by": { "type": "string", "maxLength": 128 },
+        "size_bytes": { "type": "number" },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "file_name", "file_mime", "content_base64", "uploaded_by", "size_bytes", "created_at"]
+    },
+    "PrescriptionFile": {
+      "title": "PrescriptionFile",
+      "description": "Private customer-uploaded veterinary prescription binary accessible only to owner and authorized staff.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "maxLength": 128 },
+        "user_id": { "type": "string", "maxLength": 128 },
+        "file_name": { "type": "string", "maxLength": 200 },
+        "file_mime": { "type": "string", "enum": ["application/pdf", "image/jpeg", "image/png", "image/webp", "image/avif"] },
+        "content_base64": { "type": "string", "maxLength": 960000 },
+        "size_bytes": { "type": "number" },
+        "created_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "user_id", "file_name", "file_mime", "content_base64", "size_bytes", "created_at"]
     }
   },
   "firestore": {
@@ -448,6 +480,14 @@
     "/notifications/{notificationId}": {
       "schema": { "$ref": "#/entities/Notification" },
       "description": "Customer and admin notification delivery records."
+    },
+    "/media/{mediaId}": {
+      "schema": { "$ref": "#/entities/MediaAsset" },
+      "description": "Persistent compressed product and category images."
+    },
+    "/prescription_files/{rxId}": {
+      "schema": { "$ref": "#/entities/PrescriptionFile" },
+      "description": "Private prescription file binaries isolated to customer owner and authorized staff."
     }
   }
 }

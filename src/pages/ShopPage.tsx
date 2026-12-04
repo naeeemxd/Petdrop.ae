@@ -139,18 +139,20 @@ export function ShopPage() {
           >
             All Categories
           </button>
-          {categories.map((cat) => (
-            <button
-              key={cat.id}
-              type="button"
-              onClick={() => updateParam('category', cat.id)}
-              className={`w-full text-left px-3 py-1.5 rounded-lg text-sm ${
-                selectedCategory === cat.id ? 'bg-[#EEF4ED] text-[#285943] font-semibold' : 'hover:bg-[#EEF4ED]'
-              }`}
-            >
-              {cat.name}
-            </button>
-          ))}
+          {categories
+            .filter((cat) => cat.active !== false)
+            .map((cat) => (
+              <button
+                key={cat.id}
+                type="button"
+                onClick={() => updateParam('category', cat.id)}
+                className={`w-full text-left px-3 py-1.5 rounded-lg text-sm ${
+                  selectedCategory === cat.id ? 'bg-[#EEF4ED] text-[#285943] font-semibold' : 'hover:bg-[#EEF4ED]'
+                }`}
+              >
+                {cat.name}
+              </button>
+            ))}
         </div>
       </div>
 
@@ -163,9 +165,11 @@ export function ShopPage() {
           className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] bg-white text-sm"
         >
           <option value="all">All Brands</option>
-          {brands.map((b) => (
-            <option key={b.id} value={b.id}>{b.name}</option>
-          ))}
+          {brands
+            .filter((b) => b.active !== false)
+            .map((b) => (
+              <option key={b.id} value={b.id}>{b.name}</option>
+            ))}
         </select>
       </div>
 

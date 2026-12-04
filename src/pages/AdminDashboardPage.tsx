@@ -11,6 +11,7 @@ import {
 } from 'recharts';
 import {
   AlertTriangle,
+  Award,
   Boxes,
   Check,
   Database,
@@ -22,22 +23,41 @@ import {
   Settings as SettingsIcon,
   ShieldCheck,
   ShoppingBag,
+  Trash2,
   Users,
   X,
 } from 'lucide-react';
+import { AdminPrescriptionsQueue } from '../components/admin/AdminPrescriptionsQueue';
+import { BrandLogoField } from '../components/admin/BrandLogoField';
+import { CategoryImageField } from '../components/admin/CategoryImageField';
 import { ProductImageManager } from '../components/admin/ProductImageManager';
+import {
+  ProductSpecificationsEditor,
+  type ProductSpecRow,
+  specRecordToRows,
+  specRowsToRecord,
+} from '../components/admin/ProductSpecificationsEditor';
+import { ProductVariantsManager } from '../components/admin/ProductVariantsManager';
+import { BrandLogoMark } from '../components/common/BrandLogoMark';
 import { PetDropLogo } from '../components/common/PetDropLogo';
 import { SafeImage } from '../components/common/SafeImage';
 import { useStore } from '../context/StoreContext';
 import { HERO_MEDIA } from '../data/seedCatalog';
-import { syncAdminProductToServer } from '../services/apiClient';
+import {
+  deleteAdminProductOnServer,
+  syncAdminProductToServer,
+} from '../services/apiClient';
 import {
   adminAdjustStock,
+  adminDeleteBrand,
+  adminDeleteCategory,
+  adminDeleteProduct,
   adminFetchAllOperationalData,
   adminModerateReview,
   adminReviewPrescription,
   adminSaveStoreSettings,
   adminUpdateOrderStatus,
+  adminUpsertBrand,
   adminUpsertCategory,
   adminUpsertCoupon,
   adminUpsertProduct,
@@ -46,6 +66,8 @@ import {
 } from '../services/firestoreService';
 import type {
   AdminMember,
+  Brand,
+  Category,
   Coupon,
   InventoryMovement,
   InventoryRecord,
@@ -53,6 +75,7 @@ import type {
   OrderStatus,
   Prescription,
   Product,
+  ProductVariant,
   Review,
   StaffRole,
   StoreSettings,
@@ -62,6 +85,7 @@ type AdminTab =
   | 'overview'
   | 'products'
   | 'categories'
+  | 'brands'
   | 'orders'
   | 'inventory'
   | 'prescriptions'
@@ -104,21 +128,52 @@ export function AdminDashboardPage() {
   const [newProdName, setNewProdName] = useState('');
   const [newProdSku, setNewProdSku] = useState('');
   const [newProdPrice, setNewProdPrice] = useState('95');
+  const [newProdCompareAtPrice, setNewProdCompareAtPrice] = useState('');
   const [newProdStock, setNewProdStock] = useState('25');
   const [newProdCat, setNewProdCat] = useState(categories[0]?.id || 'cat-dog-food');
   const [newProdBrand, setNewProdBrand] = useState(brands[0]?.id || 'brand-verdant-paws');
   const [newProdPetType, setNewProdPetType] = useState<Product['pet_type']>('both');
   const [newProdType, setNewProdType] = useState<Product['product_type']>('food');
   const [newProdDescription, setNewProdDescription] = useState('');
+  const [newProdIngredients, setNewProdIngredients] = useState('');
+  const [newProdSpecRows, setNewProdSpecRows] = useState<ProductSpecRow[]>([]);
+  const [newProdPackCount, setNewProdPackCount] = useState('');
+  const [newProdWeightSize, setNewProdWeightSize] = useState('');
+  const [newProdVariants, setNewProdVariants] = useState<ProductVariant[]>([]);
   const [newProdImages, setNewProdImages] = useState<string[]>([]);
   const [newProdRx, setNewProdRx] = useState(false);
+  const [savingNewProd, setSavingNewProd] = useState(false);
 
-  // Edit Product Modal State
+  // Edit & Delete Product Modal State
   const [editingProduct, setEditingProduct] = useState<Product | null>(null);
+  const [editingSpecRows, setEditingSpecRows] = useState<ProductSpecRow[]>([]);
   const [savingEdit, setSavingEdit] = useState(false);
+  const [deletingProduct, setDeletingProduct] = useState<Product | null>(null);
+  const [deletingBusy, setDeletingBusy] = useState(false);
 
-  // New Category Form
+  // New & Edit/Delete Category State
   const [newCatName, setNewCatName] = useState('');
+  const [newCatDescription, setNewCatDescription] = useState('');
+  const [newCatOrder, setNewCatOrder] = useState('');
+  const [newCatImage, setNewCatImage] = useState(HERO_MEDIA.salmonDogFood);
+  const [newCatActive, setNewCatActive] = useState(true);
+  const [savingNewCat, setSavingNewCat] = useState(false);
+  const [editingCategory, setEditingCategory] = useState<Category | null>(null);
+  const [savingCategoryEdit, setSavingCategoryEdit] = useState(false);
+  const [deletingCategory, setDeletingCategory] = useState<Category | null>(null);
+  const [deletingCategoryBusy, setDeletingCategoryBusy] = useState(false);
+
+  // New & Edit/Delete Brand State
+  const [newBrandName, setNewBrandName] = useState('');
+  const [newBrandWebsite, setNewBrandWebsite] = useState('');
+  const [newBrandDescription, setNewBrandDescription] = useState('');
+  const [newBrandLogo, setNewBrandLogo] = useState('');
+  const [newBrandActive, setNewBrandActive] = useState(true);
+  const [savingNewBrand, setSavingNewBrand] = useState(false);
+  const [editingBrand, setEditingBrand] = useState<Brand | null>(null);
+  const [savingBrandEdit, setSavingBrandEdit] = useState(false);
+  const [deletingBrand, setDeletingBrand] = useState<Brand | null>(null);
+  const [deletingBrandBusy, setDeletingBrandBusy] = useState(false);
 
   // New Coupon Form
   const [newCouponCode, setNewCouponCode] = useState('');
@@ -156,6 +211,12 @@ export function AdminDashboardPage() {
   useEffect(() => {
     void loadOperationalData();
   }, [user, staffRole]);
+
+  useEffect(() => {
+    if (tab === 'prescriptions' && user && staffRole) {
+      void loadOperationalData();
+    }
+  }, [tab, user, staffRole]);
 
   const metrics = useMemo(() => {
     const validOrders = orders.filter((o) => o.order_status !== 'Cancelled');
@@ -228,10 +289,42 @@ export function AdminDashboardPage() {
     }
   };
 
+  const sanitizeVariants = (
+    list: ProductVariant[],
+    baseSku: string,
+    fallbackPrice: number,
+    fallbackStock: number,
+  ): ProductVariant[] => {
+    const cleanSku = baseSku.trim().toUpperCase() || 'PD-ITEM';
+    return list
+      .filter((v) => v.label.trim().length > 0)
+      .slice(0, 20)
+      .map((v, idx) => {
+        const parsedCompare =
+          typeof v.compare_at_price === 'number' &&
+          Number.isFinite(v.compare_at_price) &&
+          v.compare_at_price > 0
+            ? v.compare_at_price
+            : undefined;
+        return {
+          id: v.id || `v-${idx + 1}`,
+          label: v.label.trim(),
+          sku: (v.sku || `${cleanSku}-V${idx + 1}`).trim().toUpperCase(),
+          price: Number.isFinite(Number(v.price)) && Number(v.price) >= 0 ? Number(v.price) : fallbackPrice,
+          ...(parsedCompare !== undefined ? { compare_at_price: parsedCompare } : {}),
+          stock: Math.max(0, Math.floor(Number(v.stock ?? fallbackStock) || 0)),
+        };
+      });
+  };
+
   const handleCreateProduct = async (e: React.FormEvent) => {
     e.preventDefault();
     if (newProdName.trim().length < 2 || newProdSku.trim().length < 2) {
       pushToast('Product name and SKU must each be at least 2 characters.', 'error');
+      return;
+    }
+    if (newProdVariants.some((v) => v.label.trim().length === 0)) {
+      pushToast('Fill in the label for each pack/weight option or remove blank rows.', 'error');
       return;
     }
     const slug = newProdName
@@ -244,6 +337,31 @@ export function AdminDashboardPage() {
         ? newProdImages
         : [selectedCategory?.image || HERO_MEDIA.salmonDogFood];
 
+    const basePrice = Number(newProdPrice) || 95;
+    const baseStock = Number(newProdStock) || 0;
+    const cleanVariants = sanitizeVariants(newProdVariants, newProdSku, basePrice, baseStock);
+    const resolvedPrice =
+      newProdPrice.trim() !== '' && Number(newProdPrice) > 0
+        ? Number(newProdPrice)
+        : cleanVariants[0]?.price || 95;
+    const totalVariantStock = cleanVariants.reduce((sum, v) => sum + v.stock, 0);
+    const resolvedStock =
+      cleanVariants.length > 0 && baseStock <= 0 ? totalVariantStock : baseStock;
+
+    const customSpecs = specRowsToRecord(newProdSpecRows);
+    const specs: Record<string, string> = {
+      ...(Object.keys(customSpecs).length === 0 ? { Source: 'PetDrop Admin' } : {}),
+      ...customSpecs,
+    };
+    if (newProdPackCount.trim()) {
+      specs['Pack / Tablet Count'] = newProdPackCount.trim();
+    }
+    if (newProdWeightSize.trim()) {
+      specs['Pet Weight / Breed Size'] = newProdWeightSize.trim();
+    }
+
+    const parsedCompare =
+      newProdCompareAtPrice.trim() !== '' ? Number(newProdCompareAtPrice) : undefined;
     const product: Product = {
       id: `prod_${Date.now()}`,
       name: newProdName.trim(),
@@ -255,11 +373,14 @@ export function AdminDashboardPage() {
       product_type: newProdRx ? 'medicine' : newProdType,
       description: newProdDescription.trim() || 'Added via PetDrop Admin Console.',
       images: resolvedImages,
-      price: Number(newProdPrice) || 95,
-      variants: [],
-      stock: Number(newProdStock) || 0,
-      specifications: { Source: 'PetDrop Admin' },
-      ingredients: 'Manufacturer verified formula.',
+      price: resolvedPrice,
+      ...(parsedCompare !== undefined && Number.isFinite(parsedCompare) && parsedCompare > 0
+        ? { compare_at_price: parsedCompare }
+        : {}),
+      variants: cleanVariants,
+      stock: resolvedStock,
+      specifications: specs,
+      ingredients: newProdIngredients.trim() || 'Manufacturer verified formula.',
       prescription_required: newProdRx,
       featured: false,
       best_seller: false,
@@ -267,18 +388,27 @@ export function AdminDashboardPage() {
       rating: 5,
       review_count: 0,
     };
+    setSavingNewProd(true);
     try {
       await adminUpsertProduct(product, true);
       await syncAdminProductToServer(product);
       setNewProdName('');
       setNewProdSku('');
+      setNewProdCompareAtPrice('');
       setNewProdDescription('');
+      setNewProdIngredients('');
+      setNewProdSpecRows([]);
+      setNewProdPackCount('');
+      setNewProdWeightSize('');
+      setNewProdVariants([]);
       setNewProdImages([]);
       setNewProdRx(false);
       refetchCatalog();
       pushToast(`Created product ${product.name}.`);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Failed to create product.', 'error');
+    } finally {
+      setSavingNewProd(false);
     }
   };
 
@@ -289,13 +419,44 @@ export function AdminDashboardPage() {
       pushToast('Product name and SKU must each be at least 2 characters.', 'error');
       return;
     }
+    if ((editingProduct.variants || []).some((v) => v.label.trim().length === 0)) {
+      pushToast('Fill in the label for each pack/weight option or remove blank rows.', 'error');
+      return;
+    }
     setSavingEdit(true);
     try {
       const selectedCategory = categories.find((c) => c.id === editingProduct.category_id);
+      const validCompare =
+        typeof editingProduct.compare_at_price === 'number' &&
+        Number.isFinite(editingProduct.compare_at_price) &&
+        editingProduct.compare_at_price > 0
+          ? editingProduct.compare_at_price
+          : undefined;
+      const cleanVariants = sanitizeVariants(
+        editingProduct.variants || [],
+        editingProduct.sku,
+        editingProduct.price,
+        editingProduct.stock,
+      );
+      const customUpdatedSpecs = specRowsToRecord(editingSpecRows);
+      const updatedSpecs: Record<string, string> = { ...customUpdatedSpecs };
+      if (editingProduct.specifications?.['Pack / Tablet Count']?.trim()) {
+        updatedSpecs['Pack / Tablet Count'] = editingProduct.specifications['Pack / Tablet Count'].trim();
+      }
+      if (editingProduct.specifications?.['Pet Weight / Breed Size']?.trim()) {
+        updatedSpecs['Pet Weight / Breed Size'] = editingProduct.specifications['Pet Weight / Breed Size'].trim();
+      }
+      if (Object.keys(updatedSpecs).length === 0 && editingProduct.specifications?.Source) {
+        updatedSpecs.Source = editingProduct.specifications.Source;
+      }
       const updated: Product = {
         ...editingProduct,
         name: editingProduct.name.trim(),
         sku: editingProduct.sku.trim().toUpperCase(),
+        compare_at_price: validCompare,
+        variants: cleanVariants,
+        specifications: updatedSpecs,
+        ingredients: editingProduct.ingredients?.trim() || 'Manufacturer verified formula.',
         description: editingProduct.description.trim() || 'Added via PetDrop Admin Console.',
         images:
           editingProduct.images.length > 0
@@ -314,10 +475,230 @@ export function AdminDashboardPage() {
     }
   };
 
+  const handleConfirmDeleteProduct = async () => {
+    if (!deletingProduct) return;
+    setDeletingBusy(true);
+    try {
+      await adminDeleteProduct(deletingProduct.id);
+      await deleteAdminProductOnServer(deletingProduct.id);
+      if (editingProduct?.id === deletingProduct.id) {
+        setEditingProduct(null);
+      }
+      const deletedName = deletingProduct.name;
+      setDeletingProduct(null);
+      refetchCatalog();
+      pushToast(`Deleted ${deletedName}.`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to delete product.', 'error');
+    } finally {
+      setDeletingBusy(false);
+    }
+  };
+
+  const buildCategorySlug = (raw: string) => {
+    const cleaned = raw
+      .toLowerCase()
+      .replace(/[^a-z0-9]+/g, '-')
+      .replace(/(^-|-$)/g, '')
+      .slice(0, 90);
+    return cleaned.length >= 2 ? cleaned : `cat-${Date.now().toString().slice(-4)}`;
+  };
+
+  const handleCreateCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = newCatName.trim();
+    if (trimmedName.length < 2) {
+      pushToast('Category name must be at least 2 characters.', 'error');
+      return;
+    }
+    const slug = buildCategorySlug(trimmedName);
+    const baseId = `cat-${slug}`;
+    const catId = categories.some((c) => c.id === baseId)
+      ? `${baseId}-${Date.now().toString().slice(-4)}`
+      : baseId;
+    const nextOrder =
+      newCatOrder.trim() !== '' && Number.isFinite(Number(newCatOrder))
+        ? Math.max(1, Number(newCatOrder))
+        : categories.reduce((max, c) => Math.max(max, Number(c.display_order || 0)), 0) + 1;
+
+    setSavingNewCat(true);
+    try {
+      await adminUpsertCategory(
+        {
+          id: catId,
+          name: trimmedName,
+          slug,
+          description: newCatDescription.trim() || 'Custom PetDrop category.',
+          image: newCatImage.trim() || HERO_MEDIA.salmonDogFood,
+          display_order: nextOrder,
+          active: newCatActive,
+        },
+        true,
+      );
+      setNewCatName('');
+      setNewCatDescription('');
+      setNewCatOrder('');
+      setNewCatImage(HERO_MEDIA.salmonDogFood);
+      setNewCatActive(true);
+      refetchCatalog();
+      pushToast(`Added category ${trimmedName}.`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to create category.', 'error');
+    } finally {
+      setSavingNewCat(false);
+    }
+  };
+
+  const handleSaveEditedCategory = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingCategory) return;
+    const trimmedName = editingCategory.name.trim();
+    if (trimmedName.length < 2) {
+      pushToast('Category name must be at least 2 characters.', 'error');
+      return;
+    }
+    const cleanSlug = buildCategorySlug(editingCategory.slug || trimmedName);
+    setSavingCategoryEdit(true);
+    try {
+      await adminUpsertCategory(
+        {
+          ...editingCategory,
+          name: trimmedName,
+          slug: cleanSlug,
+          description: editingCategory.description?.trim() || 'Custom PetDrop category.',
+          image: editingCategory.image?.trim() || HERO_MEDIA.salmonDogFood,
+          display_order: Number.isFinite(Number(editingCategory.display_order))
+            ? Number(editingCategory.display_order)
+            : 1,
+        },
+        false,
+      );
+      setEditingCategory(null);
+      refetchCatalog();
+      pushToast(`Updated category ${trimmedName}.`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to update category.', 'error');
+    } finally {
+      setSavingCategoryEdit(false);
+    }
+  };
+
+  const handleConfirmDeleteCategory = async () => {
+    if (!deletingCategory) return;
+    setDeletingCategoryBusy(true);
+    try {
+      await adminDeleteCategory(deletingCategory.id);
+      if (editingCategory?.id === deletingCategory.id) {
+        setEditingCategory(null);
+      }
+      const deletedName = deletingCategory.name;
+      setDeletingCategory(null);
+      refetchCatalog();
+      pushToast(`Deleted category ${deletedName}.`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to delete category.', 'error');
+    } finally {
+      setDeletingCategoryBusy(false);
+    }
+  };
+
+  const handleCreateBrand = async (e: React.FormEvent) => {
+    e.preventDefault();
+    const trimmedName = newBrandName.trim();
+    if (trimmedName.length < 2) {
+      pushToast('Brand name must be at least 2 characters.', 'error');
+      return;
+    }
+    const slug = buildCategorySlug(trimmedName);
+    const baseId = `brand-${slug}`;
+    const brandId = brands.some((b) => b.id === baseId)
+      ? `${baseId}-${Date.now().toString().slice(-4)}`
+      : baseId;
+
+    setSavingNewBrand(true);
+    try {
+      await adminUpsertBrand(
+        {
+          id: brandId,
+          name: trimmedName,
+          slug,
+          logo: newBrandLogo.trim() || undefined,
+          description: newBrandDescription.trim() || 'Authorized PetDrop partner brand.',
+          website: newBrandWebsite.trim() || undefined,
+          active: newBrandActive,
+        },
+        true,
+      );
+      setNewBrandName('');
+      setNewBrandWebsite('');
+      setNewBrandDescription('');
+      setNewBrandLogo('');
+      setNewBrandActive(true);
+      refetchCatalog();
+      pushToast(`Added brand ${trimmedName}.`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to create brand.', 'error');
+    } finally {
+      setSavingNewBrand(false);
+    }
+  };
+
+  const handleSaveEditedBrand = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!editingBrand) return;
+    const trimmedName = editingBrand.name.trim();
+    if (trimmedName.length < 2) {
+      pushToast('Brand name must be at least 2 characters.', 'error');
+      return;
+    }
+    const cleanSlug = buildCategorySlug(editingBrand.slug || trimmedName);
+    setSavingBrandEdit(true);
+    try {
+      await adminUpsertBrand(
+        {
+          ...editingBrand,
+          name: trimmedName,
+          slug: cleanSlug,
+          logo: editingBrand.logo?.trim() || undefined,
+          description: editingBrand.description?.trim() || 'Authorized PetDrop partner brand.',
+          website: editingBrand.website?.trim() || undefined,
+        },
+        false,
+      );
+      setEditingBrand(null);
+      refetchCatalog();
+      pushToast(`Updated brand ${trimmedName}.`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to update brand.', 'error');
+    } finally {
+      setSavingBrandEdit(false);
+    }
+  };
+
+  const handleConfirmDeleteBrand = async () => {
+    if (!deletingBrand) return;
+    setDeletingBrandBusy(true);
+    try {
+      await adminDeleteBrand(deletingBrand.id);
+      if (editingBrand?.id === deletingBrand.id) {
+        setEditingBrand(null);
+      }
+      const deletedName = deletingBrand.name;
+      setDeletingBrand(null);
+      refetchCatalog();
+      pushToast(`Deleted brand ${deletedName}.`);
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Failed to delete brand.', 'error');
+    } finally {
+      setDeletingBrandBusy(false);
+    }
+  };
+
   const navItems: { id: AdminTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
     { id: 'overview', label: 'Overview', icon: LayoutDashboard },
     { id: 'products', label: 'Products', icon: ShoppingBag },
     { id: 'categories', label: 'Categories', icon: Boxes },
+    { id: 'brands', label: 'Brands', icon: Award },
     { id: 'orders', label: 'Orders', icon: Package },
     { id: 'inventory', label: 'Inventory', icon: Database },
     { id: 'prescriptions', label: 'Prescriptions', icon: FileCheck2 },
@@ -448,11 +829,12 @@ export function AdminDashboardPage() {
           <div className="space-y-6">
             <form onSubmit={handleCreateProduct} className="bg-white border border-[#E5E9E3] rounded-xl p-6 space-y-4">
               <h2 className="text-base font-bold">Create New Product</h2>
-              <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-7 gap-3">
                 <input value={newProdName} onChange={(e) => setNewProdName(e.target.value)} placeholder="Product Name" className="sm:col-span-2 px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
                 <input value={newProdSku} onChange={(e) => setNewProdSku(e.target.value)} placeholder="SKU" className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
-                <input type="number" step="0.01" min="0" value={newProdPrice} onChange={(e) => setNewProdPrice(e.target.value)} placeholder="Price AED" className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
-                <input type="number" min="0" value={newProdStock} onChange={(e) => setNewProdStock(e.target.value)} placeholder="Stock" className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
+                <input type="number" step="0.01" min="0" value={newProdPrice} onChange={(e) => setNewProdPrice(e.target.value)} placeholder="Price AED" aria-label="Price AED" className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
+                <input type="number" step="0.01" min="0" value={newProdCompareAtPrice} onChange={(e) => setNewProdCompareAtPrice(e.target.value)} placeholder="Compare at AED" aria-label="Compare at price AED" className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
+                <input type="number" min="0" value={newProdStock} onChange={(e) => setNewProdStock(e.target.value)} placeholder="Stock" aria-label="Stock" className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
                 <select value={newProdCat} onChange={(e) => setNewProdCat(e.target.value)} className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm bg-white">
                   {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
                 </select>
@@ -485,6 +867,48 @@ export function AdminDashboardPage() {
                 />
               </div>
 
+              <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                <input
+                  value={newProdPackCount}
+                  onChange={(e) => setNewProdPackCount(e.target.value)}
+                  placeholder="Pack / Tablet Count (optional, e.g. 6 Chewable Tablets)"
+                  className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
+                <input
+                  value={newProdWeightSize}
+                  onChange={(e) => setNewProdWeightSize(e.target.value)}
+                  placeholder="Pet Weight / Breed Size (optional, e.g. 2–4 kg, 10–20 kg)"
+                  className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
+              </div>
+
+              <div>
+                <label className="block text-xs font-semibold text-[#8A928C] mb-1">
+                  Ingredients &amp; Composition
+                </label>
+                <textarea
+                  rows={2}
+                  value={newProdIngredients}
+                  onChange={(e) => setNewProdIngredients(e.target.value)}
+                  placeholder="e.g. Wild salmon (40%), sweet potato, omega-3 fish oil, vitamins & minerals (or active veterinary ingredients)..."
+                  className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
+              </div>
+
+              <ProductSpecificationsEditor
+                rows={newProdSpecRows}
+                onChange={setNewProdSpecRows}
+              />
+
+              <ProductVariantsManager
+                variants={newProdVariants}
+                baseSku={newProdSku}
+                basePrice={Number(newProdPrice) || 95}
+                baseStock={Number(newProdStock) || 25}
+                onChange={setNewProdVariants}
+                onNotify={pushToast}
+              />
+
               <ProductImageManager
                 images={newProdImages}
                 onChange={setNewProdImages}
@@ -496,8 +920,12 @@ export function AdminDashboardPage() {
                   <input type="checkbox" checked={newProdRx} onChange={(e) => setNewProdRx(e.target.checked)} className="accent-[#285943]" />
                   Prescription Required (Rx)
                 </label>
-                <button type="submit" className="px-5 py-2 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433]">
-                  Publish Product
+                <button
+                  type="submit"
+                  disabled={savingNewProd}
+                  className="px-5 py-2 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433] disabled:opacity-50"
+                >
+                  {savingNewProd ? 'Publishing...' : 'Publish Product'}
                 </button>
               </div>
             </form>
@@ -527,19 +955,35 @@ export function AdminDashboardPage() {
                             <p className="font-semibold text-[#303A34]">{p.name}</p>
                             <p className="text-[11px] text-[#8A928C]">
                               {p.images?.length || 0} {p.images?.length === 1 ? 'image' : 'images'}
+                              {p.variants?.length > 0 ? ` · ${p.variants.length} ${p.variants.length === 1 ? 'option' : 'options'}` : ''}
                               {!p.published ? ' · Archived' : ''}
                             </p>
                           </div>
                         </div>
                       </td>
-                      <td className="px-4 py-3 text-right">{formatPrice(p.price)}</td>
+                      <td className="px-4 py-3 text-right">
+                        <span>{formatPrice(p.price)}</span>
+                        {typeof p.compare_at_price === 'number' && p.compare_at_price > p.price && (
+                          <span className="block text-[11px] text-[#8A928C] line-through">
+                            {formatPrice(p.compare_at_price)}
+                          </span>
+                        )}
+                      </td>
                       <td className="px-4 py-3 text-right">{p.stock}</td>
                       <td className="px-4 py-3 text-xs">{p.prescription_required ? 'Rx' : 'OTC'}</td>
                       <td className="px-4 py-3">
                         <div className="flex items-center gap-3">
                           <button
                             type="button"
-                            onClick={() => setEditingProduct({ ...p, images: [...(p.images || [])] })}
+                            onClick={() => {
+                              setEditingProduct({
+                                ...p,
+                                images: [...(p.images || [])],
+                                variants: (p.variants || []).map((v) => ({ ...v })),
+                                specifications: { ...(p.specifications || {}) },
+                              });
+                              setEditingSpecRows(specRecordToRows(p.specifications));
+                            }}
                             className="inline-flex items-center gap-1 text-xs font-semibold text-[#285943] hover:underline"
                           >
                             <Pencil className="w-3.5 h-3.5" />
@@ -561,6 +1005,14 @@ export function AdminDashboardPage() {
                             className="text-xs font-semibold text-[#8A928C] hover:text-[#303A34] hover:underline"
                           >
                             {p.published ? 'Archive' : 'Publish'}
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => setDeletingProduct(p)}
+                            className="inline-flex items-center gap-1 text-xs font-semibold text-red-700 hover:underline"
+                          >
+                            <Trash2 className="w-3.5 h-3.5" />
+                            Delete
                           </button>
                         </div>
                       </td>
@@ -627,6 +1079,24 @@ export function AdminDashboardPage() {
                       />
                     </div>
                     <div>
+                      <label className="block text-xs text-[#8A928C] mb-1">Compare-at Price (AED)</label>
+                      <input
+                        type="number"
+                        step="0.01"
+                        min="0"
+                        placeholder="Optional"
+                        value={editingProduct.compare_at_price ?? ''}
+                        onChange={(e) =>
+                          setEditingProduct({
+                            ...editingProduct,
+                            compare_at_price:
+                              e.target.value === '' ? undefined : Number(e.target.value),
+                          })
+                        }
+                        className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                      />
+                    </div>
+                    <div>
                       <label className="block text-xs text-[#8A928C] mb-1">Stock</label>
                       <input
                         type="number"
@@ -681,6 +1151,70 @@ export function AdminDashboardPage() {
                     />
                   </div>
 
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-[#8A928C] mb-1">Pack / Tablet Count</label>
+                      <input
+                        value={editingProduct.specifications?.['Pack / Tablet Count'] || ''}
+                        onChange={(e) =>
+                          setEditingProduct({
+                            ...editingProduct,
+                            specifications: {
+                              ...(editingProduct.specifications || {}),
+                              'Pack / Tablet Count': e.target.value,
+                            },
+                          })
+                        }
+                        placeholder="e.g. 6 Chewable Tablets"
+                        className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-[#8A928C] mb-1">Pet Weight / Breed Size</label>
+                      <input
+                        value={editingProduct.specifications?.['Pet Weight / Breed Size'] || ''}
+                        onChange={(e) =>
+                          setEditingProduct({
+                            ...editingProduct,
+                            specifications: {
+                              ...(editingProduct.specifications || {}),
+                              'Pet Weight / Breed Size': e.target.value,
+                            },
+                          })
+                        }
+                        placeholder="e.g. 2–4 kg, 10–20 kg"
+                        className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-[#8A928C] mb-1">Ingredients &amp; Composition</label>
+                    <textarea
+                      rows={2}
+                      value={editingProduct.ingredients || ''}
+                      onChange={(e) => setEditingProduct({ ...editingProduct, ingredients: e.target.value })}
+                      placeholder="Active ingredients, nutrients, or composition details..."
+                      className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                    />
+                  </div>
+
+                  <ProductSpecificationsEditor
+                    rows={editingSpecRows}
+                    onChange={setEditingSpecRows}
+                  />
+
+                  <ProductVariantsManager
+                    variants={editingProduct.variants || []}
+                    baseSku={editingProduct.sku}
+                    basePrice={editingProduct.price}
+                    baseStock={editingProduct.stock}
+                    onChange={(nextVariants) =>
+                      setEditingProduct({ ...editingProduct, variants: nextVariants })
+                    }
+                    onNotify={pushToast}
+                  />
+
                   <ProductImageManager
                     images={editingProduct.images}
                     onChange={(imgs) => setEditingProduct({ ...editingProduct, images: imgs })}
@@ -708,7 +1242,15 @@ export function AdminDashboardPage() {
                         Prescription Required (Rx)
                       </label>
                     </div>
-                    <div className="flex items-center gap-2">
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setDeletingProduct(editingProduct)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-red-200 text-red-700 text-sm font-semibold hover:bg-red-50"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        Delete
+                      </button>
                       <button
                         type="button"
                         onClick={() => setEditingProduct(null)}
@@ -728,45 +1270,670 @@ export function AdminDashboardPage() {
                 </form>
               </div>
             )}
+
+            {deletingProduct && (
+              <div
+                className="fixed inset-0 z-[60] bg-[#303A34]/55 backdrop-blur-xs flex items-center justify-center p-4"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="delete-product-title"
+              >
+                <div className="bg-white border border-[#E5E9E3] rounded-2xl max-w-md w-full p-6 space-y-4 shadow-xl">
+                  <div className="flex items-start gap-3">
+                    <div className="w-12 h-12 rounded-xl overflow-hidden border border-[#E5E9E3] bg-[#EEF4ED] shrink-0">
+                      <SafeImage src={deletingProduct.images?.[0]} alt={deletingProduct.name} />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-mono text-[#8A928C]">{deletingProduct.sku}</p>
+                      <h3 id="delete-product-title" className="text-base font-bold text-[#303A34]">
+                        Delete this product?
+                      </h3>
+                      <p className="text-sm text-[#303A34]/80 mt-0.5 line-clamp-2">
+                        {deletingProduct.name}
+                      </p>
+                    </div>
+                  </div>
+                  <p className="text-xs text-[#8A928C] leading-relaxed">
+                    This permanently removes the product from your catalog and storefront listings. Existing customer order records remain intact.
+                  </p>
+                  <div className="flex items-center justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      disabled={deletingBusy}
+                      onClick={() => setDeletingProduct(null)}
+                      className="px-4 py-2 rounded-lg border border-[#E5E9E3] text-sm font-semibold"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingBusy}
+                      onClick={() => void handleConfirmDeleteProduct()}
+                      className="px-4 py-2 rounded-lg bg-red-700 text-white text-sm font-semibold hover:bg-red-800 disabled:opacity-50"
+                    >
+                      {deletingBusy ? 'Deleting...' : 'Delete Product'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
         {tab === 'categories' && (
           <div className="space-y-6">
             <form
-              onSubmit={async (e) => {
-                e.preventDefault();
-                if (!newCatName.trim()) return;
-                const slug = newCatName.toLowerCase().replace(/[^a-z0-9]+/g, '-');
-                await adminUpsertCategory(
-                  {
-                    id: `cat-${slug}`,
-                    name: newCatName.trim(),
-                    slug,
-                    description: 'Custom PetDrop category.',
-                    image: HERO_MEDIA.salmonDogFood,
-                    display_order: categories.length + 1,
-                    active: true,
-                  },
-                  true,
-                );
-                setNewCatName('');
-                refetchCatalog();
-                pushToast('Category added.');
-              }}
-              className="bg-white border border-[#E5E9E3] rounded-xl p-5 flex gap-3"
+              onSubmit={handleCreateCategory}
+              className="bg-white border border-[#E5E9E3] rounded-xl p-6 space-y-4"
             >
-              <input value={newCatName} onChange={(e) => setNewCatName(e.target.value)} placeholder="New Category Name" className="flex-1 px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
-              <button type="submit" className="px-4 py-2 rounded-lg bg-[#285943] text-white text-sm font-semibold">Add Category</button>
+              <h2 className="text-base font-bold">Add New Category</h2>
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                <input
+                  value={newCatName}
+                  onChange={(e) => setNewCatName(e.target.value)}
+                  placeholder="Category Name (e.g. Bird Care)"
+                  className="sm:col-span-2 px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
+                <input
+                  type="number"
+                  min="1"
+                  value={newCatOrder}
+                  onChange={(e) => setNewCatOrder(e.target.value)}
+                  placeholder={`Order (#${categories.length + 1})`}
+                  aria-label="Display Order"
+                  className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
+                <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm bg-[#F6F3E9]/40">
+                  <input
+                    type="checkbox"
+                    checked={newCatActive}
+                    onChange={(e) => setNewCatActive(e.target.checked)}
+                    className="accent-[#285943]"
+                  />
+                  Show on Storefront
+                </label>
+              </div>
+
+              <input
+                value={newCatDescription}
+                onChange={(e) => setNewCatDescription(e.target.value)}
+                placeholder="Short category description..."
+                className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+              />
+
+              <CategoryImageField
+                image={newCatImage}
+                onChange={setNewCatImage}
+                onNotify={pushToast}
+              />
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={savingNewCat}
+                  className="px-5 py-2 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433] disabled:opacity-50"
+                >
+                  {savingNewCat ? 'Adding...' : 'Add Category'}
+                </button>
+              </div>
             </form>
-            <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
-              {categories.map((c) => (
-                <div key={c.id} className="bg-white border border-[#E5E9E3] rounded-xl p-4">
-                  <p className="font-bold text-sm">{c.name}</p>
-                  <p className="text-xs text-[#8A928C] mt-1">{c.slug}</p>
-                </div>
-              ))}
+
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-bold text-[#303A34]">
+                Manage Categories ({categories.length})
+              </h2>
+              <p className="text-xs text-[#8A928C]">Edit details, change image, or delete categories below.</p>
             </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {categories.map((c) => {
+                const productCount = products.filter((p) => p.category_id === c.id).length;
+                return (
+                  <div
+                    key={c.id}
+                    className="bg-white border border-[#E5E9E3] rounded-xl overflow-hidden flex flex-col justify-between"
+                  >
+                    <div className="aspect-[4/3] bg-[#EEF4ED] relative">
+                      <SafeImage
+                        src={c.image || HERO_MEDIA.salmonDogFood}
+                        alt={c.name}
+                        className="w-full h-full object-cover"
+                      />
+                      <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-md bg-white/90 text-[11px] font-mono font-semibold text-[#303A34]">
+                        #{c.display_order}
+                      </span>
+                      {!c.active && (
+                        <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[11px] font-semibold">
+                          Hidden
+                        </span>
+                      )}
+                    </div>
+                    <div className="p-4 flex-1 flex flex-col justify-between gap-3">
+                      <div>
+                        <div className="flex items-start justify-between gap-2">
+                          <p className="font-bold text-sm text-[#303A34]">{c.name}</p>
+                          <span className="text-[11px] text-[#8A928C] whitespace-nowrap">
+                            {productCount} {productCount === 1 ? 'item' : 'items'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-mono text-[#8A928C] mt-0.5">{c.slug}</p>
+                        {c.description && (
+                          <p className="text-xs text-[#303A34]/75 line-clamp-2 mt-1.5">
+                            {c.description}
+                          </p>
+                        )}
+                      </div>
+                      <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#E5E9E3]">
+                        <button
+                          type="button"
+                          onClick={() => setEditingCategory({ ...c })}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E5E9E3] text-xs font-semibold text-[#285943] hover:bg-[#EEF4ED] transition-colors"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeletingCategory(c)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-200 bg-red-50/70 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {editingCategory && (
+              <div
+                className="fixed inset-0 z-50 bg-[#303A34]/50 backdrop-blur-xs flex items-center justify-center p-4"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="edit-category-title"
+              >
+                <form
+                  onSubmit={handleSaveEditedCategory}
+                  className="bg-white border border-[#E5E9E3] rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-5 shadow-xl"
+                >
+                  <div className="flex items-center justify-between border-b border-[#E5E9E3] pb-3">
+                    <div>
+                      <p className="text-xs font-mono text-[#8A928C]">{editingCategory.id}</p>
+                      <h3 id="edit-category-title" className="text-lg font-bold text-[#303A34]">
+                        Edit Category
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setEditingCategory(null)}
+                      aria-label="Close edit category modal"
+                      className="p-1.5 rounded-lg text-[#8A928C] hover:bg-[#EEF4ED]"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
+                    <div className="sm:col-span-2">
+                      <label className="block text-xs text-[#8A928C] mb-1">Category Name</label>
+                      <input
+                        value={editingCategory.name}
+                        onChange={(e) =>
+                          setEditingCategory({ ...editingCategory, name: e.target.value })
+                        }
+                        className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-[#8A928C] mb-1">Display Order</label>
+                      <input
+                        type="number"
+                        min="1"
+                        value={editingCategory.display_order}
+                        onChange={(e) =>
+                          setEditingCategory({
+                            ...editingCategory,
+                            display_order: Number(e.target.value) || 1,
+                          })
+                        }
+                        className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-[#8A928C] mb-1">Slug</label>
+                    <input
+                      value={editingCategory.slug}
+                      onChange={(e) =>
+                        setEditingCategory({ ...editingCategory, slug: e.target.value })
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm font-mono"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-[#8A928C] mb-1">Description</label>
+                    <textarea
+                      rows={2}
+                      value={editingCategory.description || ''}
+                      onChange={(e) =>
+                        setEditingCategory({ ...editingCategory, description: e.target.value })
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                    />
+                  </div>
+
+                  <CategoryImageField
+                    image={editingCategory.image || ''}
+                    onChange={(nextUrl) =>
+                      setEditingCategory({ ...editingCategory, image: nextUrl })
+                    }
+                    onNotify={pushToast}
+                  />
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#E5E9E3]">
+                    <label className="inline-flex items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={editingCategory.active}
+                        onChange={(e) =>
+                          setEditingCategory({ ...editingCategory, active: e.target.checked })
+                        }
+                        className="accent-[#285943]"
+                      />
+                      Active on Storefront
+                    </label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setDeletingCategory(editingCategory)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-red-200 text-red-700 text-sm font-semibold hover:bg-red-50"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        Delete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingCategory(null)}
+                        className="px-4 py-2 rounded-lg border border-[#E5E9E3] text-sm font-semibold"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={savingCategoryEdit}
+                        className="px-5 py-2 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433] disabled:opacity-50"
+                      >
+                        {savingCategoryEdit ? 'Saving...' : 'Save Changes'}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {deletingCategory && (
+              <div
+                className="fixed inset-0 z-[60] bg-[#303A34]/55 backdrop-blur-xs flex items-center justify-center p-4"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="delete-category-title"
+              >
+                <div className="bg-white border border-[#E5E9E3] rounded-2xl max-w-md w-full p-6 space-y-4 shadow-xl">
+                  <div className="flex items-start gap-3">
+                    <div className="w-12 h-12 rounded-xl overflow-hidden border border-[#E5E9E3] bg-[#EEF4ED] shrink-0">
+                      <SafeImage
+                        src={deletingCategory.image || HERO_MEDIA.salmonDogFood}
+                        alt={deletingCategory.name}
+                      />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-mono text-[#8A928C]">{deletingCategory.slug}</p>
+                      <h3 id="delete-category-title" className="text-base font-bold text-[#303A34]">
+                        Delete this category?
+                      </h3>
+                      <p className="text-sm text-[#303A34]/80 mt-0.5 line-clamp-2">
+                        {deletingCategory.name}
+                      </p>
+                    </div>
+                  </div>
+                  <p className="text-xs text-[#8A928C] leading-relaxed">
+                    {(() => {
+                      const linkedCount = products.filter(
+                        (p) => p.category_id === deletingCategory.id,
+                      ).length;
+                      return linkedCount > 0
+                        ? `${linkedCount} product${linkedCount === 1 ? ' is' : 's are'} currently linked to this category. Products will remain in your catalog, and you can reassign their category anytime.`
+                        : 'This removes the category from Admin, the Home page, and Shop category filters.';
+                    })()}
+                  </p>
+                  <div className="flex items-center justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      disabled={deletingCategoryBusy}
+                      onClick={() => setDeletingCategory(null)}
+                      className="px-4 py-2 rounded-lg border border-[#E5E9E3] text-sm font-semibold"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingCategoryBusy}
+                      onClick={() => void handleConfirmDeleteCategory()}
+                      className="px-4 py-2 rounded-lg bg-red-700 text-white text-sm font-semibold hover:bg-red-800 disabled:opacity-50"
+                    >
+                      {deletingCategoryBusy ? 'Deleting...' : 'Delete Category'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
+          </div>
+        )}
+
+        {tab === 'brands' && (
+          <div className="space-y-6">
+            <form
+              onSubmit={handleCreateBrand}
+              className="bg-white border border-[#E5E9E3] rounded-xl p-6 space-y-4"
+            >
+              <h2 className="text-base font-bold">Add Partner Brand &amp; Home Icon</h2>
+              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
+                <input
+                  value={newBrandName}
+                  onChange={(e) => setNewBrandName(e.target.value)}
+                  placeholder="Brand Name (e.g. Royal Canin)"
+                  className="sm:col-span-2 px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
+                <input
+                  type="url"
+                  value={newBrandWebsite}
+                  onChange={(e) => setNewBrandWebsite(e.target.value)}
+                  placeholder="Website (optional, https://...)"
+                  className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
+                <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm bg-[#F6F3E9]/40">
+                  <input
+                    type="checkbox"
+                    checked={newBrandActive}
+                    onChange={(e) => setNewBrandActive(e.target.checked)}
+                    className="accent-[#285943]"
+                  />
+                  Show on Home &amp; Shop
+                </label>
+              </div>
+
+              <input
+                value={newBrandDescription}
+                onChange={(e) => setNewBrandDescription(e.target.value)}
+                placeholder="Short brand tagline or description..."
+                className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+              />
+
+              <BrandLogoField
+                brandName={newBrandName}
+                logo={newBrandLogo}
+                onChange={setNewBrandLogo}
+                onNotify={pushToast}
+              />
+
+              <div className="flex justify-end">
+                <button
+                  type="submit"
+                  disabled={savingNewBrand}
+                  className="px-5 py-2 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433] disabled:opacity-50"
+                >
+                  {savingNewBrand ? 'Adding...' : 'Add Brand'}
+                </button>
+              </div>
+            </form>
+
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-bold text-[#303A34]">
+                Manage Partner Brands ({brands.length})
+              </h2>
+              <p className="text-xs text-[#8A928C]">
+                Active brands appear in the Trusted Partner Brands section at the end of the Home page.
+              </p>
+            </div>
+
+            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
+              {brands.map((b) => {
+                const productCount = products.filter((p) => p.brand_id === b.id).length;
+                return (
+                  <div
+                    key={b.id}
+                    className="bg-white border border-[#E5E9E3] rounded-xl overflow-hidden flex flex-col justify-between"
+                  >
+                    <div className="p-4 bg-[#F6F3E9]/55 border-b border-[#E5E9E3] flex items-center justify-center h-28 relative">
+                      <BrandLogoMark name={b.name} logo={b.logo} />
+                      {!b.active && (
+                        <span className="absolute top-2.5 right-2.5 text-[11px] font-semibold text-amber-800 bg-amber-100 px-2 py-0.5 rounded-md">
+                          Hidden
+                        </span>
+                      )}
+                    </div>
+                    <div className="p-4 flex-1 flex flex-col justify-between gap-3">
+                      <div>
+                        <div className="flex items-start justify-between gap-2">
+                          <p className="font-bold text-sm text-[#303A34]">{b.name}</p>
+                          <span className="text-[11px] text-[#8A928C] whitespace-nowrap">
+                            {productCount} {productCount === 1 ? 'item' : 'items'}
+                          </span>
+                        </div>
+                        <p className="text-[11px] font-mono text-[#8A928C] mt-0.5">{b.slug}</p>
+                        {b.description && (
+                          <p className="text-xs text-[#303A34]/75 line-clamp-2 mt-1.5">
+                            {b.description}
+                          </p>
+                        )}
+                      </div>
+                      <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#E5E9E3]">
+                        <button
+                          type="button"
+                          onClick={() => setEditingBrand({ ...b })}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E5E9E3] text-xs font-semibold text-[#285943] hover:bg-[#EEF4ED] transition-colors"
+                        >
+                          <Pencil className="w-3.5 h-3.5" />
+                          Edit
+                        </button>
+                        <button
+                          type="button"
+                          onClick={() => setDeletingBrand(b)}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-200 bg-red-50/70 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors"
+                        >
+                          <Trash2 className="w-3.5 h-3.5" />
+                          Delete
+                        </button>
+                      </div>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+
+            {editingBrand && (
+              <div
+                className="fixed inset-0 z-50 bg-[#303A34]/50 backdrop-blur-xs flex items-center justify-center p-4"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="edit-brand-title"
+              >
+                <form
+                  onSubmit={handleSaveEditedBrand}
+                  className="bg-white border border-[#E5E9E3] rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-5 shadow-xl"
+                >
+                  <div className="flex items-center justify-between border-b border-[#E5E9E3] pb-3">
+                    <div>
+                      <p className="text-xs font-mono text-[#8A928C]">{editingBrand.id}</p>
+                      <h3 id="edit-brand-title" className="text-lg font-bold text-[#303A34]">
+                        Edit Brand &amp; Icon
+                      </h3>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => setEditingBrand(null)}
+                      aria-label="Close edit brand modal"
+                      className="p-1.5 rounded-lg text-[#8A928C] hover:bg-[#EEF4ED]"
+                    >
+                      <X className="w-5 h-5" />
+                    </button>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+                    <div>
+                      <label className="block text-xs text-[#8A928C] mb-1">Brand Name</label>
+                      <input
+                        value={editingBrand.name}
+                        onChange={(e) =>
+                          setEditingBrand({ ...editingBrand, name: e.target.value })
+                        }
+                        className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                      />
+                    </div>
+                    <div>
+                      <label className="block text-xs text-[#8A928C] mb-1">Slug</label>
+                      <input
+                        value={editingBrand.slug}
+                        onChange={(e) =>
+                          setEditingBrand({ ...editingBrand, slug: e.target.value })
+                        }
+                        className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm font-mono"
+                      />
+                    </div>
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-[#8A928C] mb-1">Website (Optional)</label>
+                    <input
+                      type="url"
+                      value={editingBrand.website || ''}
+                      onChange={(e) =>
+                        setEditingBrand({ ...editingBrand, website: e.target.value })
+                      }
+                      placeholder="https://..."
+                      className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                    />
+                  </div>
+
+                  <div>
+                    <label className="block text-xs text-[#8A928C] mb-1">Description</label>
+                    <textarea
+                      rows={2}
+                      value={editingBrand.description || ''}
+                      onChange={(e) =>
+                        setEditingBrand({ ...editingBrand, description: e.target.value })
+                      }
+                      className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                    />
+                  </div>
+
+                  <BrandLogoField
+                    brandName={editingBrand.name}
+                    logo={editingBrand.logo || ''}
+                    onChange={(nextLogo) =>
+                      setEditingBrand({ ...editingBrand, logo: nextLogo })
+                    }
+                    onNotify={pushToast}
+                  />
+
+                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#E5E9E3]">
+                    <label className="inline-flex items-center gap-2 text-sm">
+                      <input
+                        type="checkbox"
+                        checked={editingBrand.active}
+                        onChange={(e) =>
+                          setEditingBrand({ ...editingBrand, active: e.target.checked })
+                        }
+                        className="accent-[#285943]"
+                      />
+                      Active on Home &amp; Storefront
+                    </label>
+                    <div className="flex flex-wrap items-center gap-2">
+                      <button
+                        type="button"
+                        onClick={() => setDeletingBrand(editingBrand)}
+                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-red-200 text-red-700 text-sm font-semibold hover:bg-red-50"
+                      >
+                        <Trash2 className="w-4 h-4" />
+                        Delete
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => setEditingBrand(null)}
+                        className="px-4 py-2 rounded-lg border border-[#E5E9E3] text-sm font-semibold"
+                      >
+                        Cancel
+                      </button>
+                      <button
+                        type="submit"
+                        disabled={savingBrandEdit}
+                        className="px-5 py-2 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433] disabled:opacity-50"
+                      >
+                        {savingBrandEdit ? 'Saving...' : 'Save Changes'}
+                      </button>
+                    </div>
+                  </div>
+                </form>
+              </div>
+            )}
+
+            {deletingBrand && (
+              <div
+                className="fixed inset-0 z-[60] bg-[#303A34]/55 backdrop-blur-xs flex items-center justify-center p-4"
+                role="dialog"
+                aria-modal="true"
+                aria-labelledby="delete-brand-title"
+              >
+                <div className="bg-white border border-[#E5E9E3] rounded-2xl max-w-md w-full p-6 space-y-4 shadow-xl">
+                  <div className="flex items-start gap-3">
+                    <div className="w-16 h-12 rounded-xl border border-[#E5E9E3] bg-[#F6F3E9]/70 p-2 flex items-center justify-center shrink-0">
+                      <BrandLogoMark name={deletingBrand.name} logo={deletingBrand.logo} />
+                    </div>
+                    <div className="min-w-0">
+                      <p className="text-xs font-mono text-[#8A928C]">{deletingBrand.slug}</p>
+                      <h3 id="delete-brand-title" className="text-base font-bold text-[#303A34]">
+                        Delete this brand?
+                      </h3>
+                      <p className="text-sm text-[#303A34]/80 mt-0.5 line-clamp-2">
+                        {deletingBrand.name}
+                      </p>
+                    </div>
+                  </div>
+                  <p className="text-xs text-[#8A928C] leading-relaxed">
+                    {(() => {
+                      const linkedCount = products.filter(
+                        (p) => p.brand_id === deletingBrand.id,
+                      ).length;
+                      return linkedCount > 0
+                        ? `${linkedCount} product${linkedCount === 1 ? ' is' : 's are'} currently linked to this brand. Products will stay in your catalog, and you can reassign their brand anytime.`
+                        : 'This removes the brand from Admin, the Home page showcase, and Shop filters.';
+                    })()}
+                  </p>
+                  <div className="flex items-center justify-end gap-2 pt-2">
+                    <button
+                      type="button"
+                      disabled={deletingBrandBusy}
+                      onClick={() => setDeletingBrand(null)}
+                      className="px-4 py-2 rounded-lg border border-[#E5E9E3] text-sm font-semibold"
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      disabled={deletingBrandBusy}
+                      onClick={() => void handleConfirmDeleteBrand()}
+                      className="px-4 py-2 rounded-lg bg-red-700 text-white text-sm font-semibold hover:bg-red-800 disabled:opacity-50"
+                    >
+                      {deletingBrandBusy ? 'Deleting...' : 'Delete Brand'}
+                    </button>
+                  </div>
+                </div>
+              </div>
+            )}
           </div>
         )}
 
@@ -876,47 +2043,13 @@ export function AdminDashboardPage() {
         )}
 
         {tab === 'prescriptions' && (
-          <div className="space-y-4">
-            <h2 className="text-lg font-bold">Veterinary Prescription Review Queue</h2>
-            {prescriptions.length === 0 ? (
-              <div className="bg-white border border-[#E5E9E3] rounded-xl p-8 text-sm text-[#8A928C]">
-                No prescriptions awaiting review.
-              </div>
-            ) : (
-              prescriptions.map((rx) => (
-                <div key={rx.id} className="bg-white border border-[#E5E9E3] rounded-xl p-5 flex flex-wrap items-center justify-between gap-4">
-                  <div>
-                    <p className="text-sm font-bold">{rx.pet_name} ({rx.pet_species}) · {rx.file_name}</p>
-                    <p className="text-xs text-[#8A928C]">Current Status: <strong>{rx.status}</strong> · User: {rx.user_id}</p>
-                  </div>
-                  <div className="flex items-center gap-2">
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await adminReviewPrescription(rx.id, 'Approved', 'Manually verified by authorized staff.', user.uid);
-                        void loadOperationalData();
-                        pushToast('Prescription approved.');
-                      }}
-                      className="px-3 py-1.5 rounded-lg bg-[#285943] text-white text-xs font-semibold"
-                    >
-                      Approve
-                    </button>
-                    <button
-                      type="button"
-                      onClick={async () => {
-                        await adminReviewPrescription(rx.id, 'Rejected', 'Unclear or expired veterinary prescription.', user.uid);
-                        void loadOperationalData();
-                        pushToast('Prescription rejected.', 'info');
-                      }}
-                      className="px-3 py-1.5 rounded-lg border border-red-200 text-red-700 text-xs font-semibold"
-                    >
-                      Reject
-                    </button>
-                  </div>
-                </div>
-              ))
-            )}
-          </div>
+          <AdminPrescriptionsQueue
+            prescriptions={prescriptions}
+            reviewerUid={user.uid}
+            onReview={adminReviewPrescription}
+            onRefresh={() => void loadOperationalData()}
+            pushToast={pushToast}
+          />
         )}
 
         {tab === 'coupons' && (
@@ -1082,6 +2215,14 @@ export function AdminDashboardPage() {
               <div>
                 <label className="block text-xs text-[#8A928C] mb-1">Express Shipping Fee (AED)</label>
                 <input type="number" value={settingsDraft.express_shipping_fee} onChange={(e) => setSettingsDraft({ ...settingsDraft, express_shipping_fee: Number(e.target.value) })} className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
+              </div>
+              <div>
+                <label className="block text-xs text-[#8A928C] mb-1">WhatsApp / Support Number</label>
+                <input value={settingsDraft.support_phone} onChange={(e) => setSettingsDraft({ ...settingsDraft, support_phone: e.target.value })} placeholder="+971 55 367 9851" className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
+              </div>
+              <div>
+                <label className="block text-xs text-[#8A928C] mb-1">Support Email</label>
+                <input type="email" value={settingsDraft.support_email} onChange={(e) => setSettingsDraft({ ...settingsDraft, support_email: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
               </div>
             </div>
 

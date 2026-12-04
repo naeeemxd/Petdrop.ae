@@ -207,6 +207,8 @@ export interface Prescription {
   id: string;
   user_id: string;
   order_id?: string;
+  product_id?: string;
+  product_name?: string;
   pet_name: string;
   pet_species: 'dog' | 'cat' | 'other';
   clinic_name?: string;

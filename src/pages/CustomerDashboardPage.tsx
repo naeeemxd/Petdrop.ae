@@ -18,6 +18,7 @@ import {
   getPrescriptionSignedUrl,
   uploadPrescriptionToPrivateStorage,
 } from '../services/apiClient';
+import { prepareImageForUpload, readFileAsDataUrl } from '../utils/imageUpload';
 import {
   cancelCustomerOrder,
   createPrescriptionRecord,
@@ -182,34 +183,44 @@ export function CustomerDashboardPage() {
     const file = e.target.files?.[0];
     if (!file || !rxPetName.trim()) {
       pushToast('Enter your pet name before selecting a file.', 'error');
+      e.target.value = '';
       return;
     }
-    const contentBase64 = await new Promise<string>((resolve, reject) => {
-      const reader = new FileReader();
-      reader.onload = () => resolve(String(reader.result || ''));
-      reader.onerror = () => reject(new Error('File read error'));
-      reader.readAsDataURL(file);
-    });
-    const uploaded = await uploadPrescriptionToPrivateStorage({
-      file_name: file.name,
-      file_mime: file.type,
-      content_base64: contentBase64,
-    });
-    await createPrescriptionRecord(uploaded.id, {
-      user_id: user.uid,
-      pet_name: rxPetName.trim(),
-      pet_species: rxSpecies,
-      clinic_name: rxClinic.trim() || undefined,
-      file_name: uploaded.file_name,
-      file_mime: uploaded.file_mime,
-      file_size_bytes: uploaded.file_size_bytes,
-      private_storage_ref: uploaded.private_storage_ref,
-      status: 'Uploaded',
-    });
-    setRxPetName('');
-    setRxClinic('');
-    pushToast('Prescription document uploaded privately.');
-    void loadAccountData();
+    try {
+      const isPdf =
+        file.type.toLowerCase() === 'application/pdf' ||
+        file.name.toLowerCase().endsWith('.pdf');
+      const payload = isPdf
+        ? {
+            file_name: file.name,
+            file_mime: 'application/pdf',
+            content_base64: await readFileAsDataUrl(file, file.name),
+          }
+        : await prepareImageForUpload(file, {
+            maxDimension: 1400,
+            maxOutputBytes: 620 * 1024,
+          });
+      const uploaded = await uploadPrescriptionToPrivateStorage(payload);
+      await createPrescriptionRecord(uploaded.id, {
+        user_id: user.uid,
+        pet_name: rxPetName.trim(),
+        pet_species: rxSpecies,
+        clinic_name: rxClinic.trim() || undefined,
+        file_name: uploaded.file_name,
+        file_mime: uploaded.file_mime,
+        file_size_bytes: uploaded.file_size_bytes,
+        private_storage_ref: uploaded.private_storage_ref,
+        status: 'Uploaded',
+      });
+      setRxPetName('');
+      setRxClinic('');
+      pushToast('Prescription document uploaded privately.');
+      void loadAccountData();
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Prescription upload failed.', 'error');
+    } finally {
+      e.target.value = '';
+    }
   };
 
   const sidebarItems: { id: AccountTab; label: string; icon: React.ComponentType<{ className?: string }> }[] = [
@@ -466,8 +477,8 @@ export function CustomerDashboardPage() {
                   <input value={rxClinic} onChange={(e) => setRxClinic(e.target.value)} placeholder="Clinic Name" className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
                 </div>
                 <label className="inline-flex px-4 py-2.5 rounded-lg bg-[#285943] text-white text-xs font-semibold cursor-pointer">
-                  Select File (PDF, JPG, PNG)
-                  <input type="file" accept=".pdf,image/*" onChange={handleUploadRx} className="hidden" />
+                  Select File (PDF, JPG, PNG, HEIC)
+                  <input type="file" accept=".pdf,image/*,.heic,.heif" onChange={(e) => void handleUploadRx(e)} className="sr-only" />
                 </label>
               </div>
 

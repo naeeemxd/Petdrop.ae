@@ -1,19 +1,32 @@
-import React, { useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate, useParams } from 'react-router-dom';
 import {
   AlertCircle,
+  CheckCircle2,
+  Clock,
+  FileUp,
   Heart,
   Minus,
   Plus,
+  RefreshCw,
   ShieldAlert,
   ShoppingBag,
   Star,
   Truck,
+  XCircle,
 } from 'lucide-react';
+import { motion } from 'motion/react';
 import { SafeImage } from '../components/common/SafeImage';
 import { ProductCard } from '../components/products/ProductCard';
 import { useStore } from '../context/StoreContext';
-import { submitProductReview } from '../services/firestoreService';
+import { uploadPrescriptionToPrivateStorage } from '../services/apiClient';
+import {
+  createPrescriptionRecord,
+  listUserPrescriptions,
+  submitProductReview,
+} from '../services/firestoreService';
+import type { Prescription } from '../types/petdrop';
+import { prepareImageForUpload, readFileAsDataUrl } from '../utils/imageUpload';
 
 export function ProductDetailPage() {
   const { slug } = useParams();
@@ -38,6 +51,15 @@ export function ProductDetailPage() {
   const [selectedImageIdx, setSelectedImageIdx] = useState(0);
   const [qty, setQty] = useState(1);
 
+  // Veterinary Prescription state
+  const [userPrescriptions, setUserPrescriptions] = useState<Prescription[]>([]);
+  const [rxLoading, setRxLoading] = useState(false);
+  const [rxUploading, setRxUploading] = useState(false);
+  const [rxError, setRxError] = useState<string | null>(null);
+  const [rxPetName, setRxPetName] = useState('');
+  const [rxSpecies, setRxSpecies] = useState<'dog' | 'cat' | 'other'>('dog');
+  const [rxClinic, setRxClinic] = useState('');
+
   // Review form state
   const [reviewRating, setReviewRating] = useState(5);
   const [reviewTitle, setReviewTitle] = useState('');
@@ -48,7 +70,54 @@ export function ProductDetailPage() {
     setSelectedVariantIdx(0);
     setSelectedImageIdx(0);
     setQty(1);
-  }, [slug]);
+    setRxError(null);
+    setRxSpecies(product?.pet_type === 'cat' ? 'cat' : 'dog');
+    if (typeof window.scrollTo === 'function') {
+      try {
+        window.scrollTo({ top: 0, left: 0, behavior: 'smooth' });
+      } catch {
+        window.scrollTo(0, 0);
+      }
+    }
+  }, [slug, product?.pet_type]);
+
+  const refreshPrescriptions = useCallback(async () => {
+    if (!user?.uid || !product?.prescription_required) {
+      setUserPrescriptions([]);
+      return;
+    }
+    setRxLoading(true);
+    try {
+      const list = await listUserPrescriptions(user.uid);
+      setUserPrescriptions(list);
+    } catch {
+      // Non-blocking if user has no records yet
+    } finally {
+      setRxLoading(false);
+    }
+  }, [user?.uid, product?.prescription_required]);
+
+  useEffect(() => {
+    void refreshPrescriptions();
+  }, [refreshPrescriptions]);
+
+  useEffect(() => {
+    if (!user?.uid || !product?.prescription_required) return;
+    const handleVisibility = () => {
+      if (document.visibilityState === 'visible') {
+        void refreshPrescriptions();
+      }
+    };
+    const handleFocus = () => {
+      void refreshPrescriptions();
+    };
+    window.addEventListener('focus', handleFocus);
+    document.addEventListener('visibilitychange', handleVisibility);
+    return () => {
+      window.removeEventListener('focus', handleFocus);
+      document.removeEventListener('visibilitychange', handleVisibility);
+    };
+  }, [user?.uid, product?.prescription_required, refreshPrescriptions]);
 
   if (!product) {
     return (
@@ -75,14 +144,89 @@ export function ProductDetailPage() {
     .filter((p) => p.id !== product.id && p.published && (p.category_id === product.category_id || p.pet_type === product.pet_type))
     .slice(0, 3);
 
-  const restrictedBlocked =
-    product.prescription_required && !settings.restricted_medicine_sales_enabled;
+  const relevantPrescriptions = product.prescription_required
+    ? userPrescriptions.filter((rx) => rx.product_id === product.id || !rx.product_id)
+    : [];
+  const statusPriority: Record<Prescription['status'], number> = {
+    Approved: 0,
+    'Under Review': 1,
+    Uploaded: 2,
+    Required: 3,
+    Rejected: 4,
+    Expired: 5,
+  };
+  const activeRx = [...relevantPrescriptions].sort(
+    (a, b) => (statusPriority[a.status] ?? 9) - (statusPriority[b.status] ?? 9),
+  )[0];
+  const rxApproved = !product.prescription_required || activeRx?.status === 'Approved';
+  const canPurchase = activeStock > 0 && rxApproved;
 
-  const handleBuyNow = () => {
-    if (restrictedBlocked) {
-      pushToast('Restricted prescription medicines are currently gated pending UAE licensing confirmation.', 'error');
+  const handleRxFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
+    const file = e.target.files?.[0];
+    if (!file) {
+      e.target.value = '';
       return;
     }
+    if (!user) {
+      e.target.value = '';
+      await signInWithGoogle();
+      return;
+    }
+    setRxUploading(true);
+    setRxError(null);
+    try {
+      const isPdf =
+        file.type.toLowerCase() === 'application/pdf' ||
+        file.name.toLowerCase().endsWith('.pdf');
+      const payload = isPdf
+        ? {
+            file_name: file.name,
+            file_mime: 'application/pdf',
+            content_base64: await readFileAsDataUrl(file, file.name),
+          }
+        : await prepareImageForUpload(file, {
+            maxDimension: 1400,
+            maxOutputBytes: 620 * 1024,
+          });
+
+      const uploaded = await uploadPrescriptionToPrivateStorage(payload);
+      const effectivePetName =
+        rxPetName.trim() ||
+        (rxSpecies === 'cat' ? 'My Cat' : rxSpecies === 'dog' ? 'My Dog' : 'My Pet');
+
+      await createPrescriptionRecord(uploaded.id, {
+        user_id: user.uid,
+        product_id: product.id,
+        product_name: product.name,
+        pet_name: effectivePetName,
+        pet_species: rxSpecies,
+        clinic_name: rxClinic.trim() || undefined,
+        file_name: uploaded.file_name,
+        file_mime: uploaded.file_mime,
+        file_size_bytes: uploaded.file_size_bytes,
+        private_storage_ref: uploaded.private_storage_ref,
+        status: 'Uploaded',
+      });
+
+      await refreshPrescriptions();
+      pushToast('Prescription uploaded. Add to Cart & Buy Now will enable once approved.');
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : 'Prescription upload failed.';
+      setRxError(msg);
+      pushToast(msg, 'error');
+    } finally {
+      setRxUploading(false);
+      e.target.value = '';
+    }
+  };
+
+  const handleAddToCart = () => {
+    if (!canPurchase) return;
+    addToCart(product, activeVariant, qty);
+  };
+
+  const handleBuyNow = () => {
+    if (!canPurchase) return;
     addToCart(product, activeVariant, qty);
     navigate('/checkout');
   };
@@ -158,13 +302,27 @@ export function ProductDetailPage() {
       {/* Main Contiguous Product Module */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-10 items-start">
         {/* Left Gallery */}
-        <div className="lg:col-span-6 space-y-3 lg:sticky lg:top-24">
+        <motion.div
+          key={`gallery-${product.id}`}
+          initial={{ opacity: 0.01, y: 12 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.32, ease: [0.16, 1, 0.3, 1] }}
+          className="lg:col-span-6 space-y-3 lg:sticky lg:top-24"
+        >
           <div className="aspect-[4/3] bg-white border border-[#E5E9E3] rounded-2xl overflow-hidden">
-            <SafeImage
-              src={product.images[selectedImageIdx] || product.images[0]}
-              alt={product.name}
-              className="w-full h-full object-cover"
-            />
+            <motion.div
+              key={`${product.id}-${selectedImageIdx}`}
+              initial={{ opacity: 0.75, scale: 0.99 }}
+              animate={{ opacity: 1, scale: 1 }}
+              transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
+              className="w-full h-full"
+            >
+              <SafeImage
+                src={product.images[selectedImageIdx] || product.images[0]}
+                alt={product.name}
+                className="w-full h-full object-cover"
+              />
+            </motion.div>
           </div>
           {product.images.length > 1 && (
             <div className="flex gap-3">
@@ -173,7 +331,7 @@ export function ProductDetailPage() {
                   key={i}
                   type="button"
                   onClick={() => setSelectedImageIdx(i)}
-                  className={`w-20 h-16 rounded-lg overflow-hidden border ${
+                  className={`w-20 h-16 rounded-lg overflow-hidden border transition-all ${
                     selectedImageIdx === i ? 'border-[#285943] ring-2 ring-[#285943]/30' : 'border-[#E5E9E3]'
                   }`}
                 >
@@ -182,10 +340,16 @@ export function ProductDetailPage() {
               ))}
             </div>
           )}
-        </div>
+        </motion.div>
 
         {/* Right Purchase Panel */}
-        <div className="lg:col-span-6 bg-white border border-[#E5E9E3] rounded-2xl p-6 sm:p-8 space-y-6">
+        <motion.div
+          key={`panel-${product.id}`}
+          initial={{ opacity: 0.01, y: 16 }}
+          animate={{ opacity: 1, y: 0 }}
+          transition={{ duration: 0.36, delay: 0.05, ease: [0.16, 1, 0.3, 1] }}
+          className="lg:col-span-6 bg-white border border-[#E5E9E3] rounded-2xl p-6 sm:p-8 space-y-6"
+        >
           <div className="space-y-2">
             <div className="flex items-center justify-between text-xs text-[#8A928C]">
               <span>{brand?.name || 'PetDrop'} · SKU {activeSku}</span>
@@ -215,7 +379,7 @@ export function ProductDetailPage() {
           {/* Variants */}
           {product.variants.length > 0 && (
             <div className="space-y-2">
-              <p className="text-xs font-semibold text-[#8A928C]">Select Package / Size</p>
+              <p className="text-xs font-semibold text-[#8A928C]">Select Pack / Tablet Count / Weight</p>
               <div className="flex flex-wrap gap-2">
                 {product.variants.map((v, idx) => (
                   <button
@@ -235,18 +399,154 @@ export function ProductDetailPage() {
             </div>
           )}
 
-          {/* Prescription / Compliance Notice */}
+          {/* Prescription Upload & Approval Gate */}
           {product.prescription_required && (
-            <div className="p-4 rounded-xl bg-[#EEF4ED] border border-[#A8C99A] space-y-1.5">
-              <div className="flex items-center gap-2 text-sm font-bold text-[#285943]">
-                <ShieldAlert className="w-4 h-4 shrink-0" />
-                Prescription Veterinary Medicine
+            <div
+              className={`p-4 rounded-xl border space-y-3 ${
+                rxApproved
+                  ? 'bg-[#EEF4ED] border-[#285943]/35'
+                  : activeRx
+                    ? 'bg-red-50/60 border-red-200'
+                    : 'bg-[#F6F3E9] border-[#E5E9E3]'
+              }`}
+            >
+              <div className="flex items-start justify-between gap-2">
+                <div
+                  className={`flex items-center gap-2 text-sm font-bold ${
+                    rxApproved
+                      ? 'text-[#285943]'
+                      : activeRx
+                        ? 'text-red-700'
+                        : 'text-[#285943]'
+                  }`}
+                >
+                  {rxApproved ? (
+                    <CheckCircle2 className="w-4 h-4 shrink-0 text-[#285943]" />
+                  ) : activeRx?.status === 'Rejected' || activeRx?.status === 'Expired' ? (
+                    <XCircle className="w-4 h-4 shrink-0 text-red-600" />
+                  ) : activeRx ? (
+                    <Clock className="w-4 h-4 shrink-0 text-red-600" />
+                  ) : (
+                    <ShieldAlert className="w-4 h-4 shrink-0 text-[#285943]" />
+                  )}
+                  <span>
+                    {rxApproved
+                      ? 'Prescription Approved'
+                      : activeRx?.status === 'Rejected' || activeRx?.status === 'Expired'
+                        ? 'Not Approved'
+                        : activeRx
+                          ? 'Not Approved Yet — Pending Review'
+                          : 'Veterinary Prescription Required'}
+                  </span>
+                </div>
+                {user && !rxApproved && (
+                  <button
+                    type="button"
+                    onClick={() => void refreshPrescriptions()}
+                    disabled={rxLoading}
+                    className="inline-flex items-center gap-1 text-[11px] font-semibold text-[#285943] hover:underline disabled:opacity-50 shrink-0"
+                  >
+                    <RefreshCw className={`w-3 h-3 ${rxLoading ? 'animate-spin' : ''}`} />
+                    {rxLoading ? 'Checking...' : 'Refresh Status'}
+                  </button>
+                )}
               </div>
-              <p className="text-xs text-[#303A34]/85 leading-relaxed">
-                {restrictedBlocked
-                  ? 'Restricted veterinary medicine sales are currently disabled by store administration pending UAE regulatory licensing confirmation (MOCCAE / municipal requirements).'
-                  : 'Valid veterinary prescription upload and authorized staff approval are required before dispatch.'}
-              </p>
+
+              {rxApproved && activeRx ? (
+                <p className="text-xs text-[#285943] leading-relaxed">
+                  Approved for <strong>{activeRx.pet_name}</strong> ({activeRx.file_name}).
+                </p>
+              ) : !user ? (
+                <div className="space-y-2.5">
+                  <p className="text-xs text-[#303A34]/85 leading-relaxed">
+                    Sign in to upload your veterinary prescription. Add to Cart and Buy Now will unlock once approved.
+                  </p>
+                  <button
+                    type="button"
+                    onClick={() => void signInWithGoogle()}
+                    className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#285943] text-white text-xs font-semibold hover:bg-[#1E4433] transition-colors"
+                  >
+                    <FileUp className="w-4 h-4" />
+                    Sign In to Upload Prescription
+                  </button>
+                </div>
+              ) : (
+                <div className="space-y-3">
+                  {activeRx?.status === 'Rejected' || activeRx?.status === 'Expired' ? (
+                    <p className="text-xs text-red-700 leading-relaxed">
+                      {activeRx.review_notes || 'Your prescription was not approved. Please re-upload a clear, valid veterinary prescription.'}
+                    </p>
+                  ) : activeRx ? (
+                    <p className="text-xs text-[#303A34]/85 leading-relaxed">
+                      Uploaded: <strong>{activeRx.file_name}</strong> ({activeRx.pet_name}). Waiting for staff approval — you can re-upload a clearer document if needed.
+                    </p>
+                  ) : (
+                    <p className="text-xs text-[#303A34]/85 leading-relaxed">
+                      Upload a photo or PDF of your veterinary prescription. Add to Cart and Buy Now stay disabled until approved.
+                    </p>
+                  )}
+
+                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                    <input
+                      type="text"
+                      value={rxPetName}
+                      onChange={(e) => setRxPetName(e.target.value)}
+                      placeholder="Pet name (e.g. Milo)"
+                      aria-label="Pet name"
+                      className="px-3 py-2 rounded-lg border border-[#E5E9E3] bg-white text-xs text-[#303A34]"
+                    />
+                    <select
+                      value={rxSpecies}
+                      onChange={(e) => setRxSpecies(e.target.value as 'dog' | 'cat' | 'other')}
+                      aria-label="Pet species"
+                      className="px-3 py-2 rounded-lg border border-[#E5E9E3] bg-white text-xs text-[#303A34]"
+                    >
+                      <option value="dog">Dog</option>
+                      <option value="cat">Cat</option>
+                      <option value="other">Other Pet</option>
+                    </select>
+                    <input
+                      type="text"
+                      value={rxClinic}
+                      onChange={(e) => setRxClinic(e.target.value)}
+                      placeholder="Clinic name (optional)"
+                      aria-label="Clinic name"
+                      className="px-3 py-2 rounded-lg border border-[#E5E9E3] bg-white text-xs text-[#303A34]"
+                    />
+                  </div>
+
+                  {rxError && (
+                    <p className="text-xs text-red-700 bg-red-50 border border-red-200 rounded-lg px-3 py-2">
+                      {rxError}
+                    </p>
+                  )}
+
+                  <div className="flex flex-wrap items-center gap-3">
+                    <label
+                      className={`inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#285943] text-white text-xs font-semibold hover:bg-[#1E4433] transition-colors ${
+                        rxUploading ? 'opacity-60 pointer-events-none' : 'cursor-pointer'
+                      }`}
+                    >
+                      <FileUp className="w-4 h-4" />
+                      {rxUploading
+                        ? 'Uploading Prescription...'
+                        : activeRx
+                          ? 'Re-upload Prescription'
+                          : 'Upload Prescription'}
+                      <input
+                        type="file"
+                        accept=".pdf,image/*,.heic,.heif"
+                        onChange={(e) => void handleRxFileUpload(e)}
+                        disabled={rxUploading}
+                        className="sr-only"
+                      />
+                    </label>
+                    <span className="text-[11px] text-[#8A928C]">
+                      PDF, JPG, PNG, WebP, or iPhone photo
+                    </span>
+                  </div>
+                </div>
+              )}
             </div>
           )}
 
@@ -280,18 +580,18 @@ export function ProductDetailPage() {
             <div className="grid grid-cols-1 sm:grid-cols-12 gap-2.5">
               <button
                 type="button"
-                disabled={activeStock <= 0 || restrictedBlocked}
-                onClick={() => addToCart(product, activeVariant, qty)}
-                className="sm:col-span-6 inline-flex items-center justify-center gap-2 px-5 py-3 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433] disabled:opacity-45 transition-colors"
+                disabled={!canPurchase}
+                onClick={handleAddToCart}
+                className="sm:col-span-6 inline-flex items-center justify-center gap-2 px-5 py-3 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433] disabled:bg-[#D4E2D9] disabled:text-[#738C7E] disabled:border disabled:border-[#C2D5C9] disabled:cursor-not-allowed disabled:hover:bg-[#D4E2D9] transition-colors"
               >
                 <ShoppingBag className="w-4 h-4" />
                 Add to Cart
               </button>
               <button
                 type="button"
-                disabled={activeStock <= 0 || restrictedBlocked}
+                disabled={!canPurchase}
                 onClick={handleBuyNow}
-                className="sm:col-span-4 px-5 py-3 rounded-lg bg-[#F2B96F] text-[#303A34] text-sm font-bold hover:bg-[#ebb060] disabled:opacity-45 transition-colors"
+                className="sm:col-span-4 px-5 py-3 rounded-lg bg-[#F2B96F] text-[#303A34] text-sm font-bold hover:bg-[#ebb060] disabled:bg-[#FAECD6] disabled:text-[#9F917C] disabled:border disabled:border-[#EFE0C5] disabled:cursor-not-allowed disabled:hover:bg-[#FAECD6] transition-colors"
               >
                 Buy Now
               </button>
@@ -308,6 +608,11 @@ export function ProductDetailPage() {
                 <Heart className={`w-4 h-4 ${isWishlisted ? 'fill-current' : ''}`} />
               </button>
             </div>
+            {product.prescription_required && !rxApproved && (
+              <p className="text-xs text-[#8A928C]">
+                Add to Cart and Buy Now remain disabled until your prescription is approved.
+              </p>
+            )}
           </div>
 
           <div className="pt-4 border-t border-[#E5E9E3] grid grid-cols-1 sm:grid-cols-2 gap-3 text-xs text-[#303A34]/80">
@@ -320,7 +625,7 @@ export function ProductDetailPage() {
               <span>14-day sealed returns on non-prescription nutrition & accessories.</span>
             </div>
           </div>
-        </div>
+        </motion.div>
       </div>
 
       {/* Specifications, Ingredients & Medicine Info */}

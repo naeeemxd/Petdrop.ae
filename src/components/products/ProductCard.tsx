@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import { Check, Heart, ShoppingBag, Star } from 'lucide-react';
+import { Check, FileUp, Heart, ShoppingBag, Star } from 'lucide-react';
 import { motion } from 'motion/react';
 import { Link } from 'react-router-dom';
 import { useStore } from '../../context/StoreContext';
@@ -99,6 +99,7 @@ export function ProductCard({ product }: ProductCardProps) {
 
           <p className="text-xs text-[#8A928C]">
             {product.stock > 0 ? `In stock (${product.stock})` : 'Out of stock'}
+            {product.variants.length > 1 ? ` · ${product.variants.length} size/pack options` : ''}
             {product.prescription_required ? ' · Rx Verification Required' : ''}
             {hasDiscount ? ` · Save ${discountPct}%` : ''}
           </p>
@@ -116,29 +117,39 @@ export function ProductCard({ product }: ProductCardProps) {
             )}
           </div>
 
-          <motion.button
-            type="button"
-            whileTap={{ scale: 0.94 }}
-            disabled={product.stock <= 0}
-            onClick={handleAdd}
-            className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors duration-150 disabled:opacity-45 whitespace-nowrap shrink-0 ${
-              justAdded
-                ? 'bg-[#1E4433] text-[#F2B96F]'
-                : 'bg-[#285943] text-white hover:bg-[#1E4433]'
-            }`}
-          >
-            {justAdded ? (
-              <>
-                <Check className="w-3.5 h-3.5" />
-                Added
-              </>
-            ) : (
-              <>
-                <ShoppingBag className="w-3.5 h-3.5" />
-                Add
-              </>
-            )}
-          </motion.button>
+          {product.prescription_required ? (
+            <Link
+              to={`/product/${product.slug}`}
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold border border-[#285943]/30 bg-[#EEF4ED] text-[#285943] hover:bg-[#DFEBE0] transition-colors duration-150 whitespace-nowrap shrink-0"
+            >
+              <FileUp className="w-3.5 h-3.5" />
+              Upload Rx
+            </Link>
+          ) : (
+            <motion.button
+              type="button"
+              whileTap={{ scale: 0.94 }}
+              disabled={product.stock <= 0}
+              onClick={handleAdd}
+              className={`inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg text-xs font-semibold transition-colors duration-150 disabled:opacity-45 whitespace-nowrap shrink-0 ${
+                justAdded
+                  ? 'bg-[#1E4433] text-[#F2B96F]'
+                  : 'bg-[#285943] text-white hover:bg-[#1E4433]'
+              }`}
+            >
+              {justAdded ? (
+                <>
+                  <Check className="w-3.5 h-3.5" />
+                  Added
+                </>
+              ) : (
+                <>
+                  <ShoppingBag className="w-3.5 h-3.5" />
+                  Add
+                </>
+              )}
+            </motion.button>
+          )}
         </div>
       </div>
     </article>

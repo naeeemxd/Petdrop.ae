@@ -15,22 +15,63 @@ import {
 import {
   createPrescriptionRecord,
   listUserAddresses,
+  listUserPrescriptions,
   placeTransactionalOrder,
 } from '../services/firestoreService';
-import type { CustomerAddress } from '../types/petdrop';
+import { prepareImageForUpload, readFileAsDataUrl } from '../utils/imageUpload';
+import {
+  validateCheckoutStep1Input,
+  validateDeliveryPhone,
+  validateMeaningfulText,
+} from '../utils/checkoutValidation';
+import { DeliveryLocationPicker } from '../components/checkout/DeliveryLocationPicker';
+import type { CustomerAddress, Prescription } from '../types/petdrop';
 
 const checkoutSchema = z.object({
-  full_name: z.string().min(2, 'Full name is required'),
+  full_name: z.string().superRefine((val, ctx) => {
+    const res = validateMeaningfulText(val, 'Full name', 2, 2);
+    if (!res.valid) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: res.reason || 'Full name is required' });
+    }
+  }),
   email: z.string().email('Valid email required'),
-  phone: z
-    .string()
-    .min(7, 'Phone number required')
-    .regex(/^\+?[0-9\s\-]{7,20}$/, 'Enter a valid UAE (+971) or international phone number'),
-  country: z.string().min(2),
-  emirate: z.string().min(2, 'Emirate is required'),
-  city: z.string().min(2, 'City is required'),
+  phone: z.string().superRefine((val, ctx) => {
+    const res = validateDeliveryPhone(val);
+    if (!res.valid) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: res.reason || 'Enter a valid UAE (+971) or international phone number',
+      });
+    }
+  }),
+  country: z.string().superRefine((val, ctx) => {
+    const res = validateMeaningfulText(val, 'Country', 2, 2);
+    if (!res.valid) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: res.reason || 'Country is required' });
+    }
+  }),
+  emirate: z.string().superRefine((val, ctx) => {
+    const res = validateMeaningfulText(val, 'Emirate', 2, 2);
+    if (!res.valid) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: res.reason || 'Emirate is required' });
+    }
+  }),
+  city: z.string().superRefine((val, ctx) => {
+    const res = validateMeaningfulText(val, 'City', 2, 2);
+    if (!res.valid) {
+      ctx.addIssue({ code: z.ZodIssueCode.custom, message: res.reason || 'City is required' });
+    }
+  }),
   area: z.string().optional(),
-  street: z.string().min(2, 'Street address is required'),
+  street: z.string().superRefine((val, ctx) => {
+    const res = validateMeaningfulText(val, 'Street / Villa address', 5, 3);
+    if (!res.valid) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: res.reason || 'Complete street / villa address is required',
+      });
+    }
+  }),
   building: z.string().optional(),
   apartment: z.string().optional(),
   postal_code: z.string().optional(),
@@ -68,6 +109,7 @@ export function CheckoutPage() {
   const [rxSpecies, setRxSpecies] = useState<'dog' | 'cat' | 'other'>('dog');
   const [rxClinic, setRxClinic] = useState('');
   const [rxUploadedId, setRxUploadedId] = useState<string | null>(null);
+  const [approvedRx, setApprovedRx] = useState<Prescription | null>(null);
   const [rxUploading, setRxUploading] = useState(false);
 
   // Confirmed receipt state
@@ -85,28 +127,35 @@ export function CheckoutPage() {
     [cart],
   );
 
+  const [pinnedCoords, setPinnedCoords] = useState<{ lat: number; lng: number } | null>(null);
+
   const {
     register,
     handleSubmit,
     setValue,
+    getValues,
     watch,
+    trigger,
     formState: { errors },
   } = useForm<CheckoutFormValues>({
     resolver: zodResolver(checkoutSchema),
+    mode: 'onTouched',
     defaultValues: {
       full_name: user?.displayName || '',
       email: user?.email || '',
-      phone: '+971 50 ',
-      country: settings.default_country,
+      phone: '',
+      country: settings.default_country || 'United Arab Emirates',
       emirate: settings.emirates[1] || 'Dubai',
-      city: 'Dubai',
+      city: '',
       street: '',
       delivery_method: 'standard',
-      payment_method: settings.cod_enabled ? 'cod' : 'card_gateway',
+      payment_method:
+        settings.cod_enabled || !settings.online_gateway_enabled ? 'cod' : 'card_gateway',
     },
   });
 
   const watchedDelivery = watch('delivery_method');
+  const watchedEmirate = watch('emirate');
 
   useEffect(() => {
     if (user) {
@@ -132,27 +181,60 @@ export function CheckoutPage() {
     }
   }, [user, setValue]);
 
+  useEffect(() => {
+    if (!user || !requiresPrescription) {
+      setApprovedRx(null);
+      return;
+    }
+    const rxProductIds = new Set(
+      cart.filter((i) => i.prescription_required).map((i) => i.product_id),
+    );
+    void listUserPrescriptions(user.uid)
+      .then((list) => {
+        const match =
+          list.find(
+            (rx) =>
+              rx.status === 'Approved' &&
+              (!rx.product_id || rxProductIds.has(rx.product_id)),
+          ) || null;
+        setApprovedRx(match);
+        if (match) {
+          setRxUploadedId(match.id);
+        }
+      })
+      .catch(() => {
+        // Non-fatal
+      });
+  }, [user, requiresPrescription, cart]);
+
   const handleRxFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
-    if (!file || !user) return;
+    if (!file || !user) {
+      e.target.value = '';
+      return;
+    }
     if (!rxPetName.trim()) {
       pushToast('Please enter your pet name before uploading the prescription.', 'error');
+      e.target.value = '';
       return;
     }
     setRxUploading(true);
     try {
-      const contentBase64 = await new Promise<string>((resolve, reject) => {
-        const reader = new FileReader();
-        reader.onload = () => resolve(String(reader.result || ''));
-        reader.onerror = () => reject(new Error('Failed to read file'));
-        reader.readAsDataURL(file);
-      });
+      const isPdf =
+        file.type.toLowerCase() === 'application/pdf' ||
+        file.name.toLowerCase().endsWith('.pdf');
+      const payload = isPdf
+        ? {
+            file_name: file.name,
+            file_mime: 'application/pdf',
+            content_base64: await readFileAsDataUrl(file, file.name),
+          }
+        : await prepareImageForUpload(file, {
+            maxDimension: 1400,
+            maxOutputBytes: 620 * 1024,
+          });
 
-      const uploaded = await uploadPrescriptionToPrivateStorage({
-        file_name: file.name,
-        file_mime: file.type,
-        content_base64: contentBase64,
-      });
+      const uploaded = await uploadPrescriptionToPrivateStorage(payload);
 
       await createPrescriptionRecord(uploaded.id, {
         user_id: user.uid,
@@ -171,6 +253,7 @@ export function CheckoutPage() {
       pushToast(err instanceof Error ? err.message : 'Prescription upload failed.', 'error');
     } finally {
       setRxUploading(false);
+      e.target.value = '';
     }
   };
 
@@ -238,6 +321,7 @@ export function CheckoutPage() {
           apartment: values.apartment,
           postal_code: values.postal_code,
           delivery_instructions: values.delivery_instructions,
+          ...(pinnedCoords ? { lat: pinnedCoords.lat, lng: pinnedCoords.lng } : {}),
         },
         deliveryMethod: values.delivery_method,
         paymentMethod: values.payment_method,
@@ -254,10 +338,45 @@ export function CheckoutPage() {
         intentId: paymentIntent.intent_id,
       });
 
-      void dispatchNotificationEmail({
+      await dispatchNotificationEmail({
         recipient_email: values.email,
         subject: `PetDrop Order Confirmation ${orderNumber}`,
         event_type: 'order_created',
+        order: {
+          order_number: orderNumber,
+          customer_name: values.full_name,
+          customer_email: values.email,
+          customer_phone: values.phone,
+          delivery_method: values.delivery_method,
+          payment_method: values.payment_method,
+          payment_status: paymentIntent.status,
+          shipping_address: {
+            emirate: values.emirate,
+            city: values.city,
+            area: values.area,
+            street: values.street,
+            building: values.building,
+            apartment: values.apartment,
+            delivery_instructions: values.delivery_instructions,
+          },
+          items: serverQuote.items.map((item) => ({
+            name: item.name,
+            variant_label: item.variant_label,
+            sku: item.sku,
+            quantity: item.quantity,
+            unit_price: item.unit_price,
+            line_total: item.line_total,
+          })),
+          subtotal: serverQuote.subtotal,
+          discount: serverQuote.discount,
+          coupon_code: serverQuote.coupon_code,
+          shipping_fee: serverQuote.shipping_fee,
+          tax: serverQuote.tax,
+          total: serverQuote.total,
+          currency: serverQuote.currency,
+          requires_prescription: serverQuote.requires_prescription,
+          prescription_id: rxUploadedId || undefined,
+        },
       });
 
       clearCart();
@@ -272,10 +391,24 @@ export function CheckoutPage() {
       setStep(4);
       pushToast(`Order ${orderNumber} placed successfully.`);
     } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Order creation failed.', 'error');
+      let message = err instanceof Error ? err.message : 'Order creation failed.';
+      if (message.startsWith('{')) {
+        try {
+          const parsed = JSON.parse(message) as { error?: string };
+          if (parsed.error) message = parsed.error;
+        } catch {
+          // keep original message
+        }
+      }
+      pushToast(message, 'error');
     } finally {
       setPlacingOrder(false);
     }
+  };
+
+  const onInvalidOrder = () => {
+    setStep(1);
+    pushToast('Please complete your required contact and delivery address fields.', 'error');
   };
 
   if (confirmedOrder && step === 4) {
@@ -390,7 +523,7 @@ export function CheckoutPage() {
         </div>
       </div>
 
-      <form onSubmit={handleSubmit(onConfirmOrder)} className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
+      <form onSubmit={handleSubmit(onConfirmOrder, onInvalidOrder)} className="grid grid-cols-1 lg:grid-cols-12 gap-8 items-start">
         <div className="lg:col-span-8 bg-white border border-[#E5E9E3] rounded-2xl p-6 sm:p-8 space-y-6">
           {step === 1 && (
             <div className="space-y-6">
@@ -398,18 +531,52 @@ export function CheckoutPage() {
                 <h2 className="text-lg font-bold">Customer Information</h2>
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-xs font-semibold text-[#8A928C] mb-1">Full Name</label>
-                    <input {...register('full_name')} className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm" />
+                    <label htmlFor="checkout-full-name" className="block text-xs font-semibold text-[#8A928C] mb-1">
+                      Full Name *
+                    </label>
+                    <input
+                      id="checkout-full-name"
+                      {...register('full_name')}
+                      placeholder="Your full name"
+                      className={`w-full px-3.5 py-2.5 rounded-lg border text-sm ${
+                        errors.full_name ? 'border-red-400 bg-red-50/30' : 'border-[#E5E9E3]'
+                      }`}
+                    />
                     {errors.full_name && <p className="text-xs text-red-600 mt-1">{errors.full_name.message}</p>}
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-[#8A928C] mb-1">Email</label>
-                    <input {...register('email')} className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm bg-[#F6F3E9]/50" readOnly />
+                    <label htmlFor="checkout-email" className="block text-xs font-semibold text-[#8A928C] mb-1">
+                      Email *
+                    </label>
+                    <input
+                      id="checkout-email"
+                      {...register('email')}
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm bg-[#F6F3E9]/50"
+                      readOnly
+                    />
+                    {errors.email && <p className="text-xs text-red-600 mt-1">{errors.email.message}</p>}
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="block text-xs font-semibold text-[#8A928C] mb-1">UAE / Mobile Phone (+971)</label>
-                    <input {...register('phone')} className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm" />
-                    {errors.phone && <p className="text-xs text-red-600 mt-1">{errors.phone.message}</p>}
+                    <label htmlFor="checkout-phone" className="block text-xs font-semibold text-[#8A928C] mb-1">
+                      UAE / Mobile Phone (+971) *
+                    </label>
+                    <input
+                      id="checkout-phone"
+                      type="tel"
+                      inputMode="tel"
+                      {...register('phone')}
+                      placeholder="e.g. +971 50 482 1934 or 050 482 1934"
+                      className={`w-full px-3.5 py-2.5 rounded-lg border text-sm ${
+                        errors.phone ? 'border-red-400 bg-red-50/30' : 'border-[#E5E9E3]'
+                      }`}
+                    />
+                    {errors.phone ? (
+                      <p className="text-xs text-red-600 mt-1">{errors.phone.message}</p>
+                    ) : (
+                      <p className="text-[11px] text-[#8A928C] mt-1">
+                        Courier verification requires your active mobile number.
+                      </p>
+                    )}
                   </div>
                 </div>
               </div>
@@ -423,13 +590,15 @@ export function CheckoutPage() {
                         key={addr.id}
                         type="button"
                         onClick={() => {
-                          setValue('full_name', addr.full_name);
-                          setValue('phone', addr.phone);
-                          setValue('emirate', addr.emirate);
-                          setValue('city', addr.city);
-                          setValue('street', addr.street);
-                          setValue('building', addr.building || '');
-                          setValue('apartment', addr.apartment || '');
+                          setValue('full_name', addr.full_name, { shouldValidate: true });
+                          setValue('phone', addr.phone, { shouldValidate: true });
+                          setValue('country', addr.country, { shouldValidate: true });
+                          setValue('emirate', addr.emirate, { shouldValidate: true });
+                          setValue('city', addr.city, { shouldValidate: true });
+                          setValue('area', addr.area || '', { shouldValidate: true });
+                          setValue('street', addr.street, { shouldValidate: true });
+                          setValue('building', addr.building || '', { shouldValidate: true });
+                          setValue('apartment', addr.apartment || '', { shouldValidate: true });
                         }}
                         className="text-left p-3 rounded-xl border border-[#E5E9E3] hover:border-[#285943] text-xs space-y-0.5"
                       >
@@ -443,44 +612,159 @@ export function CheckoutPage() {
 
               <div className="space-y-4 pt-2 border-t border-[#E5E9E3]">
                 <h2 className="text-lg font-bold">Delivery Address</h2>
+
+                <DeliveryLocationPicker
+                  selectedEmirate={watchedEmirate || 'Dubai'}
+                  pinnedCoords={pinnedCoords}
+                  pushToast={pushToast}
+                  onLocationResolved={(resolved) => {
+                    const matchedEmirate =
+                      settings.emirates.find(
+                        (em) => em.toLowerCase() === (resolved.emirate || '').toLowerCase(),
+                      ) ||
+                      settings.emirates[1] ||
+                      'Dubai';
+                    setPinnedCoords({ lat: resolved.lat, lng: resolved.lng });
+                    setValue('country', resolved.country || settings.default_country || 'United Arab Emirates', {
+                      shouldValidate: true,
+                      shouldDirty: true,
+                    });
+                    setValue('emirate', matchedEmirate, {
+                      shouldValidate: true,
+                      shouldDirty: true,
+                    });
+                    setValue('city', resolved.city || matchedEmirate, {
+                      shouldValidate: true,
+                      shouldDirty: true,
+                    });
+                    if (resolved.resolved_by === 'google_geocoding') {
+                      setValue('area', resolved.area || '', { shouldValidate: true, shouldDirty: true });
+                      setValue('street', resolved.street || '', { shouldValidate: true, shouldDirty: true });
+                      setValue('building', resolved.building || '', { shouldValidate: true, shouldDirty: true });
+                      setValue('postal_code', resolved.postal_code || '', {
+                        shouldValidate: true,
+                        shouldDirty: true,
+                      });
+                    } else {
+                      if (resolved.area) {
+                        setValue('area', resolved.area, { shouldValidate: true, shouldDirty: true });
+                      }
+                      if (resolved.street) {
+                        setValue('street', resolved.street, { shouldValidate: true, shouldDirty: true });
+                      }
+                      if (resolved.building) {
+                        setValue('building', resolved.building, { shouldValidate: true, shouldDirty: true });
+                      }
+                      if (resolved.postal_code) {
+                        setValue('postal_code', resolved.postal_code, {
+                          shouldValidate: true,
+                          shouldDirty: true,
+                        });
+                      }
+                    }
+                  }}
+                />
+
                 <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                   <div>
-                    <label className="block text-xs font-semibold text-[#8A928C] mb-1">Country</label>
-                    <input {...register('country')} className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm" />
+                    <label htmlFor="checkout-country" className="block text-xs font-semibold text-[#8A928C] mb-1">
+                      Country *
+                    </label>
+                    <input
+                      id="checkout-country"
+                      {...register('country')}
+                      className={`w-full px-3.5 py-2.5 rounded-lg border text-sm ${
+                        errors.country ? 'border-red-400 bg-red-50/30' : 'border-[#E5E9E3]'
+                      }`}
+                    />
+                    {errors.country && <p className="text-xs text-red-600 mt-1">{errors.country.message}</p>}
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-[#8A928C] mb-1">Emirate / State</label>
-                    <select {...register('emirate')} className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm bg-white">
+                    <label htmlFor="checkout-emirate" className="block text-xs font-semibold text-[#8A928C] mb-1">
+                      Emirate / State *
+                    </label>
+                    <select
+                      id="checkout-emirate"
+                      {...register('emirate')}
+                      className={`w-full px-3.5 py-2.5 rounded-lg border text-sm bg-white ${
+                        errors.emirate ? 'border-red-400 bg-red-50/30' : 'border-[#E5E9E3]'
+                      }`}
+                    >
                       {settings.emirates.map((em) => (
                         <option key={em} value={em}>{em}</option>
                       ))}
                     </select>
+                    {errors.emirate && <p className="text-xs text-red-600 mt-1">{errors.emirate.message}</p>}
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-[#8A928C] mb-1">City</label>
-                    <input {...register('city')} className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm" />
+                    <label htmlFor="checkout-city" className="block text-xs font-semibold text-[#8A928C] mb-1">
+                      City *
+                    </label>
+                    <input
+                      id="checkout-city"
+                      {...register('city')}
+                      placeholder="e.g. Dubai / Abu Dhabi / Al Ain"
+                      className={`w-full px-3.5 py-2.5 rounded-lg border text-sm ${
+                        errors.city ? 'border-red-400 bg-red-50/30' : 'border-[#E5E9E3]'
+                      }`}
+                    />
                     {errors.city && <p className="text-xs text-red-600 mt-1">{errors.city.message}</p>}
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-[#8A928C] mb-1">Area / Community</label>
-                    <input {...register('area')} placeholder="e.g. Jumeirah / Al Reem" className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm" />
+                    <label htmlFor="checkout-area" className="block text-xs font-semibold text-[#8A928C] mb-1">
+                      Area / Community
+                    </label>
+                    <input
+                      id="checkout-area"
+                      {...register('area')}
+                      placeholder="e.g. Jumeirah / Al Reem"
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm"
+                    />
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="block text-xs font-semibold text-[#8A928C] mb-1">Street / Villa</label>
-                    <input {...register('street')} placeholder="Street name and villa/plot" className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm" />
+                    <label htmlFor="checkout-street" className="block text-xs font-semibold text-[#8A928C] mb-1">
+                      Street / Villa *
+                    </label>
+                    <input
+                      id="checkout-street"
+                      {...register('street')}
+                      placeholder="Street name and villa/plot number"
+                      className={`w-full px-3.5 py-2.5 rounded-lg border text-sm ${
+                        errors.street ? 'border-red-400 bg-red-50/30' : 'border-[#E5E9E3]'
+                      }`}
+                    />
                     {errors.street && <p className="text-xs text-red-600 mt-1">{errors.street.message}</p>}
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-[#8A928C] mb-1">Building</label>
-                    <input {...register('building')} className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm" />
+                    <label htmlFor="checkout-building" className="block text-xs font-semibold text-[#8A928C] mb-1">
+                      Building
+                    </label>
+                    <input
+                      id="checkout-building"
+                      {...register('building')}
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm"
+                    />
                   </div>
                   <div>
-                    <label className="block text-xs font-semibold text-[#8A928C] mb-1">Apartment / Unit</label>
-                    <input {...register('apartment')} className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm" />
+                    <label htmlFor="checkout-apartment" className="block text-xs font-semibold text-[#8A928C] mb-1">
+                      Apartment / Unit
+                    </label>
+                    <input
+                      id="checkout-apartment"
+                      {...register('apartment')}
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm"
+                    />
                   </div>
                   <div className="sm:col-span-2">
-                    <label className="block text-xs font-semibold text-[#8A928C] mb-1">Delivery Instructions</label>
-                    <input {...register('delivery_instructions')} placeholder="Gate code or call upon arrival" className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm" />
+                    <label htmlFor="checkout-instructions" className="block text-xs font-semibold text-[#8A928C] mb-1">
+                      Delivery Instructions
+                    </label>
+                    <input
+                      id="checkout-instructions"
+                      {...register('delivery_instructions')}
+                      placeholder="Gate code or call upon arrival"
+                      className="w-full px-3.5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm"
+                    />
                   </div>
                 </div>
               </div>
@@ -488,7 +772,23 @@ export function CheckoutPage() {
               <div className="flex justify-end">
                 <button
                   type="button"
-                  onClick={() => setStep(2)}
+                  onClick={async () => {
+                    const step1Values = getValues();
+                    const check = validateCheckoutStep1Input(step1Values);
+                    const valid = await trigger(
+                      ['full_name', 'email', 'phone', 'country', 'emirate', 'city', 'street'],
+                      { shouldFocus: true },
+                    );
+                    if (valid && check.valid) {
+                      setStep(2);
+                    } else {
+                      pushToast(
+                        check.firstError ||
+                          'Please enter a valid phone number and complete delivery address.',
+                        'error',
+                      );
+                    }
+                  }}
                   className="px-6 py-2.5 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433]"
                 >
                   Continue to Delivery & Verification
@@ -558,11 +858,28 @@ export function CheckoutPage() {
                 <div className="p-5 rounded-xl bg-[#EEF4ED] border border-[#A8C99A] space-y-4">
                   <div className="flex items-center gap-2 font-bold text-[#285943]">
                     <ShieldAlert className="w-5 h-5" />
-                    Veterinary Prescription Verification Required
+                    Veterinary Prescription Verification
                   </div>
-                  {!settings.restricted_medicine_sales_enabled ? (
+                  {approvedRx ? (
+                    <div className="flex items-start gap-2.5 text-sm text-[#285943] bg-white border border-[#A8C99A] rounded-lg p-3.5">
+                      <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
+                      <div>
+                        <p className="font-bold">
+                          Approved Prescription Verified ({approvedRx.pet_name})
+                        </p>
+                        <p className="text-xs text-[#303A34]/80 mt-0.5">
+                          Document: {approvedRx.file_name}
+                          {approvedRx.product_name ? ` · ${approvedRx.product_name}` : ''}
+                        </p>
+                      </div>
+                    </div>
+                  ) : !settings.restricted_medicine_sales_enabled ? (
                     <p className="text-sm text-red-700">
-                      Restricted medicine checkout is disabled pending UAE veterinary licensing confirmation. Please remove prescription-only items from your cart to proceed.
+                      An approved veterinary prescription is required before checkout. Upload your prescription on the product page or in your{' '}
+                      <Link to="/account/prescriptions" className="underline font-semibold">
+                        Account Prescriptions
+                      </Link>{' '}
+                      section and wait for approval.
                     </p>
                   ) : (
                     <div className="space-y-3">
@@ -593,8 +910,8 @@ export function CheckoutPage() {
                       </div>
                       <label className="inline-flex items-center gap-2 px-4 py-2.5 rounded-lg bg-[#285943] text-white text-xs font-semibold cursor-pointer">
                         <FileUp className="w-4 h-4" />
-                        {rxUploading ? 'Uploading securely...' : rxUploadedId ? 'Prescription Uploaded ✓' : 'Upload Vet Prescription (PDF / JPG / PNG)'}
-                        <input type="file" accept=".pdf,image/*" onChange={handleRxFileUpload} className="hidden" />
+                        {rxUploading ? 'Uploading securely...' : rxUploadedId ? 'Prescription Uploaded ✓' : 'Upload Vet Prescription (PDF / JPG / PNG / HEIC)'}
+                        <input type="file" accept=".pdf,image/*,.heic,.heif" onChange={(e) => void handleRxFileUpload(e)} className="sr-only" />
                       </label>
                     </div>
                   )}
@@ -625,7 +942,7 @@ export function CheckoutPage() {
             <div className="space-y-6">
               <h2 className="text-lg font-bold">Select Payment Method</h2>
               <div className="space-y-3">
-                {settings.cod_enabled && (
+                {(settings.cod_enabled || !settings.online_gateway_enabled) && (
                   <label className="flex items-start gap-3 p-4 rounded-xl border border-[#E5E9E3] cursor-pointer hover:border-[#285943]">
                     <input type="radio" value="cod" {...register('payment_method')} className="mt-1 accent-[#285943]" />
                     <div>

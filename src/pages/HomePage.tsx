@@ -1,6 +1,7 @@
 import { ArrowRight, CheckCircle2, Lock, ShieldCheck, Star, Truck } from 'lucide-react';
 import { motion } from 'motion/react';
 import { Link } from 'react-router-dom';
+import { TrustedBrandsCarousel } from '../components/common/TrustedBrandsCarousel';
 import { SafeImage } from '../components/common/SafeImage';
 import { ProductCard } from '../components/products/ProductCard';
 import { useStore } from '../context/StoreContext';
@@ -134,7 +135,9 @@ export function HomePage() {
         </div>
 
         <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
-          {categories.slice(0, 10).map((cat, idx) => (
+          {categories
+            .filter((cat) => cat.active !== false)
+            .map((cat, idx) => (
             <motion.div
               key={cat.id}
               {...scrollRevealProps(Math.min(idx * 0.03, 0.2))}
@@ -285,29 +288,7 @@ export function HomePage() {
         </div>
       </section>
 
-      {/* 8. Trusted Brands */}
-      <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
-        <div className="text-center max-w-xl mx-auto">
-          <h2 className="text-2xl font-bold text-[#303A34]">Trusted Partner Brands</h2>
-          <p className="text-sm text-[#8A928C] mt-1">
-            Sourced exclusively through authorized veterinary and nutrition distributors.
-          </p>
-        </div>
-        <div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-5 gap-4">
-          {brands.map((brand) => (
-            <Link
-              key={brand.id}
-              to={`/shop?brand=${brand.id}`}
-              className="bg-white border border-[#E5E9E3] rounded-xl p-5 text-center hover:border-[#285943] hover:-translate-y-0.5 hover:shadow-xs transition-[transform,border-color,box-shadow] duration-200"
-            >
-              <p className="text-sm font-bold text-[#285943]">{brand.name}</p>
-              <p className="text-xs text-[#8A928C] mt-1 line-clamp-2">{brand.description}</p>
-            </Link>
-          ))}
-        </div>
-      </section>
-
-      {/* 9. Verified Testimonials */}
+      {/* 8. Verified Testimonials */}
       <section className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 space-y-6">
         <div>
           <h2 className="text-2xl sm:text-3xl font-bold text-[#303A34]">Verified UAE Pet Parents</h2>
@@ -336,6 +317,45 @@ export function HomePage() {
           ))}
         </div>
       </section>
+
+      {/* 9. Trusted Partner Brands Showcase (End of Home Page) */}
+      {brands.some((b) => b.active !== false) && (
+        <section
+          aria-labelledby="trusted-brands-heading"
+          className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 pb-4"
+        >
+          <motion.div
+            {...scrollRevealProps(0.04)}
+            className="bg-white border border-[#E5E9E3] rounded-2xl p-6 sm:p-10 shadow-[0_14px_40px_-24px_rgba(48,58,52,0.12)] space-y-8"
+          >
+            <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 border-b border-[#E5E9E3] pb-6">
+              <div className="space-y-1.5 max-w-xl">
+                <p className="text-xs font-semibold text-[#285943]">
+                  Authorized Makers · Veterinary &amp; Nutrition Partners
+                </p>
+                <h2
+                  id="trusted-brands-heading"
+                  className="text-2xl sm:text-3xl font-bold text-[#303A34] text-balance"
+                >
+                  Trusted Partner Brands
+                </h2>
+                <p className="text-sm text-[#8A928C]">
+                  Every brand on PetDrop is sourced directly through certified regional distributors.
+                </p>
+              </div>
+              <Link
+                to="/shop"
+                className="group inline-flex items-center gap-1.5 text-sm font-semibold text-[#285943] hover:underline whitespace-nowrap shrink-0"
+              >
+                Explore All Brands
+                <ArrowRight className="w-4 h-4 transition-transform duration-200 group-hover:translate-x-0.5" />
+              </Link>
+            </div>
+
+            <TrustedBrandsCarousel brands={brands} />
+          </motion.div>
+        </section>
+      )}
     </div>
   );
 }

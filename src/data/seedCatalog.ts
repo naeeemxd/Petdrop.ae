@@ -43,7 +43,7 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   // UAE compliance: restricted-medicine sales disabled by default until regulatory licensing is verified
   restricted_medicine_sales_enabled: false,
   support_email: 'support@petdrop.ae',
-  support_phone: '+971 4 555 0190',
+  support_phone: '+971 55 367 9851',
   default_country: 'United Arab Emirates',
   emirates: [
     'Abu Dhabi',

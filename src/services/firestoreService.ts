@@ -2,6 +2,7 @@ import {
   addDoc,
   collection,
   deleteDoc,
+  deleteField,
   doc,
   getDoc,
   getDocs,
@@ -94,6 +95,63 @@ function stripUndefined<T extends Record<string, unknown>>(obj: T): Record<strin
   return Object.fromEntries(Object.entries(obj).filter(([, v]) => v !== undefined));
 }
 
+const DELETED_SEED_IDS_KEY = 'petdrop_deleted_seed_ids_v1';
+const DELETED_CAT_IDS_KEY = 'petdrop_deleted_cat_ids_v1';
+const DELETED_BRAND_IDS_KEY = 'petdrop_deleted_brand_ids_v1';
+
+function readIdSet(key: string): Set<string> {
+  try {
+    const raw = localStorage.getItem(key);
+    return new Set(raw ? (JSON.parse(raw) as string[]) : []);
+  } catch {
+    return new Set();
+  }
+}
+
+function addIdToSet(key: string, id: string) {
+  try {
+    const next = readIdSet(key);
+    next.add(id);
+    localStorage.setItem(key, JSON.stringify(Array.from(next)));
+  } catch {
+    // ignore storage failures
+  }
+}
+
+function getDeletedSeedIds(): Set<string> {
+  return readIdSet(DELETED_SEED_IDS_KEY);
+}
+
+function markSeedIdDeleted(productId: string) {
+  addIdToSet(DELETED_SEED_IDS_KEY, productId);
+}
+
+function getDeletedCategoryIds(): Set<string> {
+  return readIdSet(DELETED_CAT_IDS_KEY);
+}
+
+function markCategoryIdDeleted(categoryId: string) {
+  addIdToSet(DELETED_CAT_IDS_KEY, categoryId);
+}
+
+function getDeletedBrandIds(): Set<string> {
+  return readIdSet(DELETED_BRAND_IDS_KEY);
+}
+
+function markBrandIdDeleted(brandId: string) {
+  addIdToSet(DELETED_BRAND_IDS_KEY, brandId);
+}
+
+function clearDeletedSeedIds() {
+  try {
+    localStorage.removeItem(DELETED_SEED_IDS_KEY);
+    localStorage.removeItem(DELETED_CAT_IDS_KEY);
+    localStorage.removeItem(DELETED_BRAND_IDS_KEY);
+  } catch {
+    // ignore storage failures
+  }
+}
+
 export async function seedCatalogToFirestore(actorUid: string, actorEmail: string) {
   try {
     const batch = writeBatch(db);
@@ -159,6 +217,7 @@ export async function seedCatalogToFirestore(actorUid: string, actorEmail: strin
       created_at: serverTimestamp(),
     });
     await batch.commit();
+    clearDeletedSeedIds();
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, 'catalog_seed');
   }
@@ -169,10 +228,16 @@ export async function fetchStorefrontData(includeUnpublished = false) {
     const productsQuery = includeUnpublished
       ? query(collection(db, 'products'))
       : query(collection(db, 'products'), where('published', '==', true));
+    const categoriesQuery = includeUnpublished
+      ? query(collection(db, 'categories'))
+      : query(collection(db, 'categories'), where('active', '==', true));
+    const brandsQuery = includeUnpublished
+      ? query(collection(db, 'brands'))
+      : query(collection(db, 'brands'), where('active', '==', true));
     const [prodSnap, catSnap, brandSnap, bannerSnap, settingsSnap, reviewSnap] = await Promise.all([
       getDocs(productsQuery),
-      getDocs(query(collection(db, 'categories'), where('active', '==', true))),
-      getDocs(query(collection(db, 'brands'), where('active', '==', true))),
+      getDocs(categoriesQuery),
+      getDocs(brandsQuery),
       getDocs(query(collection(db, 'banners'), where('active', '==', true))),
       getDoc(doc(db, 'settings', 'store')),
       getDocs(query(collection(db, 'reviews'), where('approved', '==', true), limit(30))),
@@ -208,46 +273,96 @@ export async function fetchStorefrontData(includeUnpublished = false) {
       return raw;
     });
 
+    const firestoreCategories = catSnap.docs.map((d) => {
+      const raw = { id: d.id, ...(d.data() as Omit<Category, 'id'>) };
+      const seedCat = seedCategoriesById.get(raw.id);
+      if (seedCat && (!raw.image || legacySharedPaths.has(raw.image))) {
+        return { ...raw, image: seedCat.image };
+      }
+      return raw;
+    });
+
+    const hasSeededCatalog = !catSnap.empty && settingsSnap.exists();
+    const deletedSeedIds = getDeletedSeedIds();
+    const deletedCategoryIds = getDeletedCategoryIds();
+
     let products: Product[];
-    if (prodSnap.empty) {
-      products = SEED_PRODUCTS;
-    } else if (catSnap.empty || firestoreProducts.length < SEED_PRODUCTS.length) {
+    if (!hasSeededCatalog) {
       const mergedMap = new Map<string, Product>();
       for (const sp of SEED_PRODUCTS) {
-        mergedMap.set(sp.id, sp);
+        if (!deletedSeedIds.has(sp.id)) {
+          mergedMap.set(sp.id, sp);
+        }
       }
       for (const fp of firestoreProducts) {
         mergedMap.set(fp.id, fp);
       }
-      products = Array.from(mergedMap.values());
+      const combined = Array.from(mergedMap.values());
+      products = includeUnpublished ? combined : combined.filter((p) => p.published);
     } else {
       products = firestoreProducts;
     }
 
-    const categories = catSnap.empty
-      ? SEED_CATEGORIES
-      : catSnap.docs
-          .map((d) => {
-            const raw = { id: d.id, ...(d.data() as Omit<Category, 'id'>) };
-            const seedCat = seedCategoriesById.get(raw.id);
-            if (seedCat && (!raw.image || legacySharedPaths.has(raw.image))) {
-              return { ...raw, image: seedCat.image };
-            }
-            return raw;
-          })
-          .sort((a, b) => a.display_order - b.display_order);
+    let categories: Category[];
+    if (!hasSeededCatalog) {
+      const mergedCatMap = new Map<string, Category>();
+      for (const sc of SEED_CATEGORIES) {
+        if (!deletedCategoryIds.has(sc.id)) {
+          mergedCatMap.set(sc.id, sc);
+        }
+      }
+      for (const fc of firestoreCategories) {
+        mergedCatMap.set(fc.id, fc);
+      }
+      const combinedCats = Array.from(mergedCatMap.values());
+      categories = (includeUnpublished ? combinedCats : combinedCats.filter((c) => c.active)).sort(
+        (a, b) => a.display_order - b.display_order || a.name.localeCompare(b.name),
+      );
+    } else {
+      categories = firestoreCategories.sort(
+        (a, b) => a.display_order - b.display_order || a.name.localeCompare(b.name),
+      );
+    }
 
-    const brands = brandSnap.empty
-      ? SEED_BRANDS
-      : brandSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Brand, 'id'>) }));
+    const deletedBrandIds = getDeletedBrandIds();
+    const firestoreBrands = brandSnap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<Brand, 'id'>),
+    }));
+    let brands: Brand[];
+    if (!hasSeededCatalog) {
+      const mergedBrandMap = new Map<string, Brand>();
+      for (const sb of SEED_BRANDS) {
+        if (!deletedBrandIds.has(sb.id)) {
+          mergedBrandMap.set(sb.id, sb);
+        }
+      }
+      for (const fb of firestoreBrands) {
+        mergedBrandMap.set(fb.id, fb);
+      }
+      const combinedBrands = Array.from(mergedBrandMap.values());
+      brands = includeUnpublished
+        ? combinedBrands
+        : combinedBrands.filter((b) => b.active !== false);
+    } else {
+      brands = firestoreBrands;
+    }
 
     const banners = bannerSnap.empty
       ? SEED_BANNERS
       : bannerSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Banner, 'id'>) }));
 
-    const settings: StoreSettings = settingsSnap.exists()
+    const rawSettings = settingsSnap.exists()
       ? (settingsSnap.data() as StoreSettings)
       : DEFAULT_STORE_SETTINGS;
+    const settings: StoreSettings = {
+      ...DEFAULT_STORE_SETTINGS,
+      ...rawSettings,
+      support_phone:
+        !rawSettings.support_phone || rawSettings.support_phone === '+971 4 555 0190'
+          ? DEFAULT_STORE_SETTINGS.support_phone
+          : rawSettings.support_phone,
+    };
 
     const reviews = reviewSnap.empty
       ? SEED_REVIEWS
@@ -260,7 +375,7 @@ export async function fetchStorefrontData(includeUnpublished = false) {
       banners,
       settings,
       reviews,
-      isFirestoreSeeded: !catSnap.empty && firestoreProducts.length >= SEED_PRODUCTS.length,
+      isFirestoreSeeded: hasSeededCatalog,
     };
   } catch (err) {
     console.warn('Falling back to default storefront catalog while Firestore initializes:', err);
@@ -416,6 +531,10 @@ export async function placeTransactionalOrder(params: {
         }
       });
 
+      const cleanItems = params.items.map((item) => stripUndefined({ ...item }));
+      const cleanCustomer = stripUndefined({ ...params.customerSnapshot });
+      const cleanShippingAddress = stripUndefined({ ...params.shippingAddressSnapshot });
+
       const initialOrderStatus: OrderStatus =
         params.paymentMethod === 'cod' ? 'Pending' : 'Awaiting Payment';
 
@@ -423,9 +542,9 @@ export async function placeTransactionalOrder(params: {
         order_number: params.orderNumber,
         user_id: params.userId,
         idempotency_key: params.idempotencyKey,
-        items: params.items,
-        customer_snapshot: params.customerSnapshot,
-        shipping_address_snapshot: params.shippingAddressSnapshot,
+        items: cleanItems,
+        customer_snapshot: cleanCustomer,
+        shipping_address_snapshot: cleanShippingAddress,
         delivery_method: params.deliveryMethod,
         payment_method: params.paymentMethod,
         subtotal: params.subtotal,
@@ -555,9 +674,12 @@ export async function createPrescriptionRecord(
   payload: Omit<Prescription, 'id' | 'created_at' | 'updated_at'>,
 ) {
   try {
-    await setDoc(doc(db, 'prescriptions', rxId), {
+    const cleanPayload = stripUndefined({
       ...payload,
       status: 'Uploaded',
+    });
+    await setDoc(doc(db, 'prescriptions', rxId), {
+      ...cleanPayload,
       created_at: serverTimestamp(),
       updated_at: serverTimestamp(),
     });
@@ -667,7 +789,8 @@ export async function adminFetchAllOperationalData() {
 export async function adminUpsertProduct(product: Product, isNew: boolean) {
   const ref = doc(db, 'products', product.id);
   const { created_at: _c, updated_at: _u, id: _id, ...rawRest } = product;
-  const cleanRest = stripUndefined(rawRest);
+  const cleanVariants = (rawRest.variants || []).map((v) => stripUndefined({ ...v }));
+  const cleanRest = stripUndefined({ ...rawRest, variants: cleanVariants });
   try {
     if (isNew) {
       await setDoc(ref, {
@@ -686,12 +809,22 @@ export async function adminUpsertProduct(product: Product, isNew: boolean) {
       } else {
         await updateDoc(ref, {
           ...cleanRest,
+          ...(rawRest.compare_at_price === undefined ? { compare_at_price: deleteField() } : {}),
           updated_at: serverTimestamp(),
         });
       }
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `products/${product.id}`);
+  }
+}
+
+export async function adminDeleteProduct(productId: string) {
+  try {
+    await deleteDoc(doc(db, 'products', productId));
+    markSeedIdDeleted(productId);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `products/${productId}`);
   }
 }
 
@@ -828,8 +961,21 @@ export async function adminUpsertCoupon(coupon: Coupon, isNew: boolean) {
 
 export async function adminUpsertCategory(cat: Category, isNew: boolean) {
   const ref = doc(db, 'categories', cat.id);
-  const { id: _id, ...rawRest } = cat;
-  const cleanRest = stripUndefined(rawRest);
+  const { id: _id, created_at: _c, updated_at: _u, ...rawRest } = cat as Category & {
+    created_at?: unknown;
+    updated_at?: unknown;
+  };
+  const sanitized = {
+    ...rawRest,
+    name: rawRest.name.trim(),
+    slug: rawRest.slug.trim().toLowerCase(),
+    description: rawRest.description?.trim() ? rawRest.description.trim() : undefined,
+    image: rawRest.image?.trim() ? rawRest.image.trim().slice(0, 500) : undefined,
+    parent_id: rawRest.parent_id?.trim() ? rawRest.parent_id.trim() : undefined,
+    display_order: Number.isFinite(Number(rawRest.display_order)) ? Number(rawRest.display_order) : 1,
+    active: Boolean(rawRest.active),
+  };
+  const cleanRest = stripUndefined(sanitized);
   try {
     if (isNew) {
       await setDoc(ref, {
@@ -838,13 +984,89 @@ export async function adminUpsertCategory(cat: Category, isNew: boolean) {
         updated_at: serverTimestamp(),
       });
     } else {
-      await updateDoc(ref, {
-        ...cleanRest,
-        updated_at: serverTimestamp(),
-      });
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        await setDoc(ref, {
+          ...cleanRest,
+          created_at: serverTimestamp(),
+          updated_at: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(ref, {
+          ...cleanRest,
+          ...(sanitized.description === undefined ? { description: deleteField() } : {}),
+          ...(sanitized.image === undefined ? { image: deleteField() } : {}),
+          ...(sanitized.parent_id === undefined ? { parent_id: deleteField() } : {}),
+          updated_at: serverTimestamp(),
+        });
+      }
     }
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `categories/${cat.id}`);
+  }
+}
+
+export async function adminDeleteCategory(categoryId: string) {
+  try {
+    await deleteDoc(doc(db, 'categories', categoryId));
+    markCategoryIdDeleted(categoryId);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `categories/${categoryId}`);
+  }
+}
+
+export async function adminUpsertBrand(brand: Brand, isNew: boolean) {
+  const ref = doc(db, 'brands', brand.id);
+  const { id: _id, created_at: _c, updated_at: _u, ...rawRest } = brand as Brand & {
+    created_at?: unknown;
+    updated_at?: unknown;
+  };
+  const sanitized = {
+    ...rawRest,
+    name: rawRest.name.trim().slice(0, 120),
+    slug: rawRest.slug.trim().toLowerCase().slice(0, 120),
+    logo: rawRest.logo?.trim() ? rawRest.logo.trim().slice(0, 500) : undefined,
+    description: rawRest.description?.trim() ? rawRest.description.trim().slice(0, 800) : undefined,
+    website: rawRest.website?.trim() ? rawRest.website.trim().slice(0, 300) : undefined,
+    active: Boolean(rawRest.active),
+  };
+  const cleanRest = stripUndefined(sanitized);
+  try {
+    if (isNew) {
+      await setDoc(ref, {
+        ...cleanRest,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    } else {
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        await setDoc(ref, {
+          ...cleanRest,
+          created_at: serverTimestamp(),
+          updated_at: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(ref, {
+          ...cleanRest,
+          ...(sanitized.logo === undefined ? { logo: deleteField() } : {}),
+          ...(sanitized.description === undefined ? { description: deleteField() } : {}),
+          ...(sanitized.website === undefined ? { website: deleteField() } : {}),
+          updated_at: serverTimestamp(),
+        });
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `brands/${brand.id}`);
+  }
+}
+
+export async function adminDeleteBrand(brandId: string) {
+  try {
+    await deleteDoc(doc(db, 'brands', brandId));
+    markBrandIdDeleted(brandId);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `brands/${brandId}`);
   }
 }
 

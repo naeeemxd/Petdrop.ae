@@ -16,20 +16,29 @@ import {
   Check,
   Database,
   FileCheck2,
+  Gift,
+  ImagePlus,
   LayoutDashboard,
+  LayoutTemplate,
   Package,
   Pencil,
   Percent,
   Settings as SettingsIcon,
   ShieldCheck,
   ShoppingBag,
+  Sparkles,
   Trash2,
   Users,
   X,
 } from 'lucide-react';
+import { AdminCategoriesPanel } from '../components/admin/AdminCategoriesPanel';
+import { AdminHomeSectionsPanel } from '../components/admin/AdminHomeSectionsPanel';
+import { AdminOrdersPanel } from '../components/admin/AdminOrdersPanel';
 import { AdminPrescriptionsQueue } from '../components/admin/AdminPrescriptionsQueue';
+import { AdminShowcaseCardsPanel } from '../components/admin/AdminShowcaseCardsPanel';
+import { AdminStarterBundlesPanel } from '../components/admin/AdminStarterBundlesPanel';
 import { BrandLogoField } from '../components/admin/BrandLogoField';
-import { CategoryImageField } from '../components/admin/CategoryImageField';
+import { ProductCategoriesSelector } from '../components/admin/ProductCategoriesSelector';
 import { ProductImageManager } from '../components/admin/ProductImageManager';
 import {
   ProductSpecificationsEditor,
@@ -44,21 +53,22 @@ import { SafeImage } from '../components/common/SafeImage';
 import { useStore } from '../context/StoreContext';
 import { HERO_MEDIA } from '../data/seedCatalog';
 import {
+  getProductCategoryIds,
+  normalizeCategorySelection,
+} from '../utils/catalogHelpers';
+import {
   deleteAdminProductOnServer,
   syncAdminProductToServer,
 } from '../services/apiClient';
 import {
   adminAdjustStock,
   adminDeleteBrand,
-  adminDeleteCategory,
   adminDeleteProduct,
   adminFetchAllOperationalData,
   adminModerateReview,
   adminReviewPrescription,
   adminSaveStoreSettings,
-  adminUpdateOrderStatus,
   adminUpsertBrand,
-  adminUpsertCategory,
   adminUpsertCoupon,
   adminUpsertProduct,
   adminUpsertStaffMember,
@@ -67,12 +77,10 @@ import {
 import type {
   AdminMember,
   Brand,
-  Category,
   Coupon,
   InventoryMovement,
   InventoryRecord,
   Order,
-  OrderStatus,
   Prescription,
   Product,
   ProductVariant,
@@ -86,6 +94,10 @@ type AdminTab =
   | 'products'
   | 'categories'
   | 'brands'
+  | 'bundles'
+  | 'showcase_cards'
+  | 'hero_slider'
+  | 'home_sections'
   | 'orders'
   | 'inventory'
   | 'prescriptions'
@@ -104,6 +116,9 @@ export function AdminDashboardPage() {
     products,
     categories,
     brands,
+    starterBundles,
+    showcaseCards,
+    banners,
     settings,
     isFirestoreSeeded,
     refetchCatalog,
@@ -130,7 +145,9 @@ export function AdminDashboardPage() {
   const [newProdPrice, setNewProdPrice] = useState('95');
   const [newProdCompareAtPrice, setNewProdCompareAtPrice] = useState('');
   const [newProdStock, setNewProdStock] = useState('25');
-  const [newProdCat, setNewProdCat] = useState(categories[0]?.id || 'cat-dog-food');
+  const [newProdCats, setNewProdCats] = useState<string[]>([
+    categories[0]?.id || 'cat-dog-food',
+  ]);
   const [newProdBrand, setNewProdBrand] = useState(brands[0]?.id || 'brand-verdant-paws');
   const [newProdPetType, setNewProdPetType] = useState<Product['pet_type']>('both');
   const [newProdType, setNewProdType] = useState<Product['product_type']>('food');
@@ -150,18 +167,6 @@ export function AdminDashboardPage() {
   const [savingEdit, setSavingEdit] = useState(false);
   const [deletingProduct, setDeletingProduct] = useState<Product | null>(null);
   const [deletingBusy, setDeletingBusy] = useState(false);
-
-  // New & Edit/Delete Category State
-  const [newCatName, setNewCatName] = useState('');
-  const [newCatDescription, setNewCatDescription] = useState('');
-  const [newCatOrder, setNewCatOrder] = useState('');
-  const [newCatImage, setNewCatImage] = useState(HERO_MEDIA.salmonDogFood);
-  const [newCatActive, setNewCatActive] = useState(true);
-  const [savingNewCat, setSavingNewCat] = useState(false);
-  const [editingCategory, setEditingCategory] = useState<Category | null>(null);
-  const [savingCategoryEdit, setSavingCategoryEdit] = useState(false);
-  const [deletingCategory, setDeletingCategory] = useState<Category | null>(null);
-  const [deletingCategoryBusy, setDeletingCategoryBusy] = useState(false);
 
   // New & Edit/Delete Brand State
   const [newBrandName, setNewBrandName] = useState('');
@@ -213,7 +218,7 @@ export function AdminDashboardPage() {
   }, [user, staffRole]);
 
   useEffect(() => {
-    if (tab === 'prescriptions' && user && staffRole) {
+    if ((tab === 'prescriptions' || tab === 'orders') && user && staffRole) {
       void loadOperationalData();
     }
   }, [tab, user, staffRole]);
@@ -230,13 +235,14 @@ export function AdminDashboardPage() {
   }, [orders, products]);
 
   const categoryChartData = useMemo(() => {
-    return categories.slice(0, 6).map((cat) => ({
-      name: cat.name,
-      products: products.filter((p) => p.category_id === cat.id).length,
-      stock: products
-        .filter((p) => p.category_id === cat.id)
-        .reduce((sum, p) => sum + p.stock, 0),
-    }));
+    return categories.slice(0, 6).map((cat) => {
+      const catProducts = products.filter((p) => getProductCategoryIds(p).includes(cat.id));
+      return {
+        name: cat.name,
+        products: catProducts.length,
+        stock: catProducts.reduce((sum, p) => sum + p.stock, 0),
+      };
+    });
   }, [categories, products]);
 
   if (!authReady) {
@@ -331,7 +337,11 @@ export function AdminDashboardPage() {
       .toLowerCase()
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/(^-|-$)/g, '');
-    const selectedCategory = categories.find((c) => c.id === newProdCat);
+    const normalizedCats = normalizeCategorySelection(
+      newProdCats[0] || categories[0]?.id || 'cat-dog-food',
+      newProdCats,
+    );
+    const selectedCategory = categories.find((c) => c.id === normalizedCats.category_id);
     const resolvedImages =
       newProdImages.length > 0
         ? newProdImages
@@ -368,7 +378,8 @@ export function AdminDashboardPage() {
       slug: `${slug}-${Date.now().toString().slice(-4)}`,
       sku: newProdSku.trim().toUpperCase(),
       brand_id: newProdBrand,
-      category_id: newProdCat,
+      category_id: normalizedCats.category_id,
+      category_ids: normalizedCats.category_ids,
       pet_type: newProdPetType,
       product_type: newProdRx ? 'medicine' : newProdType,
       description: newProdDescription.trim() || 'Added via PetDrop Admin Console.',
@@ -425,7 +436,11 @@ export function AdminDashboardPage() {
     }
     setSavingEdit(true);
     try {
-      const selectedCategory = categories.find((c) => c.id === editingProduct.category_id);
+      const normalizedCats = normalizeCategorySelection(
+        editingProduct.category_id,
+        editingProduct.category_ids,
+      );
+      const selectedCategory = categories.find((c) => c.id === normalizedCats.category_id);
       const validCompare =
         typeof editingProduct.compare_at_price === 'number' &&
         Number.isFinite(editingProduct.compare_at_price) &&
@@ -451,6 +466,8 @@ export function AdminDashboardPage() {
       }
       const updated: Product = {
         ...editingProduct,
+        category_id: normalizedCats.category_id,
+        category_ids: normalizedCats.category_ids,
         name: editingProduct.name.trim(),
         sku: editingProduct.sku.trim().toUpperCase(),
         compare_at_price: validCompare,
@@ -502,104 +519,6 @@ export function AdminDashboardPage() {
       .replace(/(^-|-$)/g, '')
       .slice(0, 90);
     return cleaned.length >= 2 ? cleaned : `cat-${Date.now().toString().slice(-4)}`;
-  };
-
-  const handleCreateCategory = async (e: React.FormEvent) => {
-    e.preventDefault();
-    const trimmedName = newCatName.trim();
-    if (trimmedName.length < 2) {
-      pushToast('Category name must be at least 2 characters.', 'error');
-      return;
-    }
-    const slug = buildCategorySlug(trimmedName);
-    const baseId = `cat-${slug}`;
-    const catId = categories.some((c) => c.id === baseId)
-      ? `${baseId}-${Date.now().toString().slice(-4)}`
-      : baseId;
-    const nextOrder =
-      newCatOrder.trim() !== '' && Number.isFinite(Number(newCatOrder))
-        ? Math.max(1, Number(newCatOrder))
-        : categories.reduce((max, c) => Math.max(max, Number(c.display_order || 0)), 0) + 1;
-
-    setSavingNewCat(true);
-    try {
-      await adminUpsertCategory(
-        {
-          id: catId,
-          name: trimmedName,
-          slug,
-          description: newCatDescription.trim() || 'Custom PetDrop category.',
-          image: newCatImage.trim() || HERO_MEDIA.salmonDogFood,
-          display_order: nextOrder,
-          active: newCatActive,
-        },
-        true,
-      );
-      setNewCatName('');
-      setNewCatDescription('');
-      setNewCatOrder('');
-      setNewCatImage(HERO_MEDIA.salmonDogFood);
-      setNewCatActive(true);
-      refetchCatalog();
-      pushToast(`Added category ${trimmedName}.`);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Failed to create category.', 'error');
-    } finally {
-      setSavingNewCat(false);
-    }
-  };
-
-  const handleSaveEditedCategory = async (e: React.FormEvent) => {
-    e.preventDefault();
-    if (!editingCategory) return;
-    const trimmedName = editingCategory.name.trim();
-    if (trimmedName.length < 2) {
-      pushToast('Category name must be at least 2 characters.', 'error');
-      return;
-    }
-    const cleanSlug = buildCategorySlug(editingCategory.slug || trimmedName);
-    setSavingCategoryEdit(true);
-    try {
-      await adminUpsertCategory(
-        {
-          ...editingCategory,
-          name: trimmedName,
-          slug: cleanSlug,
-          description: editingCategory.description?.trim() || 'Custom PetDrop category.',
-          image: editingCategory.image?.trim() || HERO_MEDIA.salmonDogFood,
-          display_order: Number.isFinite(Number(editingCategory.display_order))
-            ? Number(editingCategory.display_order)
-            : 1,
-        },
-        false,
-      );
-      setEditingCategory(null);
-      refetchCatalog();
-      pushToast(`Updated category ${trimmedName}.`);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Failed to update category.', 'error');
-    } finally {
-      setSavingCategoryEdit(false);
-    }
-  };
-
-  const handleConfirmDeleteCategory = async () => {
-    if (!deletingCategory) return;
-    setDeletingCategoryBusy(true);
-    try {
-      await adminDeleteCategory(deletingCategory.id);
-      if (editingCategory?.id === deletingCategory.id) {
-        setEditingCategory(null);
-      }
-      const deletedName = deletingCategory.name;
-      setDeletingCategory(null);
-      refetchCatalog();
-      pushToast(`Deleted category ${deletedName}.`);
-    } catch (err) {
-      pushToast(err instanceof Error ? err.message : 'Failed to delete category.', 'error');
-    } finally {
-      setDeletingCategoryBusy(false);
-    }
   };
 
   const handleCreateBrand = async (e: React.FormEvent) => {
@@ -699,6 +618,10 @@ export function AdminDashboardPage() {
     { id: 'products', label: 'Products', icon: ShoppingBag },
     { id: 'categories', label: 'Categories', icon: Boxes },
     { id: 'brands', label: 'Brands', icon: Award },
+    { id: 'bundles', label: 'Starter Bundles', icon: Gift },
+    { id: 'showcase_cards', label: 'Showcase Cards', icon: Sparkles },
+    { id: 'hero_slider', label: 'Hero Images', icon: ImagePlus },
+    { id: 'home_sections', label: 'Promos & Tips', icon: LayoutTemplate },
     { id: 'orders', label: 'Orders', icon: Package },
     { id: 'inventory', label: 'Inventory', icon: Database },
     { id: 'prescriptions', label: 'Prescriptions', icon: FileCheck2 },
@@ -829,16 +752,20 @@ export function AdminDashboardPage() {
           <div className="space-y-6">
             <form onSubmit={handleCreateProduct} className="bg-white border border-[#E5E9E3] rounded-xl p-6 space-y-4">
               <h2 className="text-base font-bold">Create New Product</h2>
-              <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-7 gap-3">
+              <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                 <input value={newProdName} onChange={(e) => setNewProdName(e.target.value)} placeholder="Product Name" className="sm:col-span-2 px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
                 <input value={newProdSku} onChange={(e) => setNewProdSku(e.target.value)} placeholder="SKU" className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
                 <input type="number" step="0.01" min="0" value={newProdPrice} onChange={(e) => setNewProdPrice(e.target.value)} placeholder="Price AED" aria-label="Price AED" className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
                 <input type="number" step="0.01" min="0" value={newProdCompareAtPrice} onChange={(e) => setNewProdCompareAtPrice(e.target.value)} placeholder="Compare at AED" aria-label="Compare at price AED" className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
                 <input type="number" min="0" value={newProdStock} onChange={(e) => setNewProdStock(e.target.value)} placeholder="Stock" aria-label="Stock" className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
-                <select value={newProdCat} onChange={(e) => setNewProdCat(e.target.value)} className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm bg-white">
-                  {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-                </select>
               </div>
+
+              <ProductCategoriesSelector
+                categories={categories}
+                selectedIds={newProdCats}
+                onChange={setNewProdCats}
+                onNotify={pushToast}
+              />
 
               <div className="grid grid-cols-1 sm:grid-cols-3 lg:grid-cols-6 gap-3">
                 <select value={newProdBrand} onChange={(e) => setNewProdBrand(e.target.value)} className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm bg-white">
@@ -954,6 +881,11 @@ export function AdminDashboardPage() {
                           <div>
                             <p className="font-semibold text-[#303A34]">{p.name}</p>
                             <p className="text-[11px] text-[#8A928C]">
+                              {getProductCategoryIds(p)
+                                .map((cid) => categories.find((c) => c.id === cid)?.name)
+                                .filter(Boolean)
+                                .join(' · ')}
+                              {' · '}
                               {p.images?.length || 0} {p.images?.length === 1 ? 'image' : 'images'}
                               {p.variants?.length > 0 ? ` · ${p.variants.length} ${p.variants.length === 1 ? 'option' : 'options'}` : ''}
                               {!p.published ? ' · Archived' : ''}
@@ -978,6 +910,7 @@ export function AdminDashboardPage() {
                             onClick={() => {
                               setEditingProduct({
                                 ...p,
+                                category_ids: getProductCategoryIds(p),
                                 images: [...(p.images || [])],
                                 variants: (p.variants || []).map((v) => ({ ...v })),
                                 specifications: { ...(p.specifications || {}) },
@@ -1107,16 +1040,6 @@ export function AdminDashboardPage() {
                       />
                     </div>
                     <div>
-                      <label className="block text-xs text-[#8A928C] mb-1">Category</label>
-                      <select
-                        value={editingProduct.category_id}
-                        onChange={(e) => setEditingProduct({ ...editingProduct, category_id: e.target.value })}
-                        className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm bg-white"
-                      >
-                        {categories.map((c) => <option key={c.id} value={c.id}>{c.name}</option>)}
-                      </select>
-                    </div>
-                    <div>
                       <label className="block text-xs text-[#8A928C] mb-1">Brand</label>
                       <select
                         value={editingProduct.brand_id}
@@ -1140,6 +1063,20 @@ export function AdminDashboardPage() {
                       </select>
                     </div>
                   </div>
+
+                  <ProductCategoriesSelector
+                    categories={categories}
+                    selectedIds={getProductCategoryIds(editingProduct)}
+                    onChange={(nextIds) => {
+                      const normalized = normalizeCategorySelection(nextIds[0] || editingProduct.category_id, nextIds);
+                      setEditingProduct({
+                        ...editingProduct,
+                        category_id: normalized.category_id,
+                        category_ids: normalized.category_ids,
+                      });
+                    }}
+                    onNotify={pushToast}
+                  />
 
                   <div>
                     <label className="block text-xs text-[#8A928C] mb-1">Description</label>
@@ -1321,317 +1258,12 @@ export function AdminDashboardPage() {
         )}
 
         {tab === 'categories' && (
-          <div className="space-y-6">
-            <form
-              onSubmit={handleCreateCategory}
-              className="bg-white border border-[#E5E9E3] rounded-xl p-6 space-y-4"
-            >
-              <h2 className="text-base font-bold">Add New Category</h2>
-              <div className="grid grid-cols-1 sm:grid-cols-4 gap-3">
-                <input
-                  value={newCatName}
-                  onChange={(e) => setNewCatName(e.target.value)}
-                  placeholder="Category Name (e.g. Bird Care)"
-                  className="sm:col-span-2 px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
-                />
-                <input
-                  type="number"
-                  min="1"
-                  value={newCatOrder}
-                  onChange={(e) => setNewCatOrder(e.target.value)}
-                  placeholder={`Order (#${categories.length + 1})`}
-                  aria-label="Display Order"
-                  className="px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
-                />
-                <label className="inline-flex items-center gap-2 px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm bg-[#F6F3E9]/40">
-                  <input
-                    type="checkbox"
-                    checked={newCatActive}
-                    onChange={(e) => setNewCatActive(e.target.checked)}
-                    className="accent-[#285943]"
-                  />
-                  Show on Storefront
-                </label>
-              </div>
-
-              <input
-                value={newCatDescription}
-                onChange={(e) => setNewCatDescription(e.target.value)}
-                placeholder="Short category description..."
-                className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
-              />
-
-              <CategoryImageField
-                image={newCatImage}
-                onChange={setNewCatImage}
-                onNotify={pushToast}
-              />
-
-              <div className="flex justify-end">
-                <button
-                  type="submit"
-                  disabled={savingNewCat}
-                  className="px-5 py-2 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433] disabled:opacity-50"
-                >
-                  {savingNewCat ? 'Adding...' : 'Add Category'}
-                </button>
-              </div>
-            </form>
-
-            <div className="flex items-center justify-between gap-2">
-              <h2 className="text-base font-bold text-[#303A34]">
-                Manage Categories ({categories.length})
-              </h2>
-              <p className="text-xs text-[#8A928C]">Edit details, change image, or delete categories below.</p>
-            </div>
-
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
-              {categories.map((c) => {
-                const productCount = products.filter((p) => p.category_id === c.id).length;
-                return (
-                  <div
-                    key={c.id}
-                    className="bg-white border border-[#E5E9E3] rounded-xl overflow-hidden flex flex-col justify-between"
-                  >
-                    <div className="aspect-[4/3] bg-[#EEF4ED] relative">
-                      <SafeImage
-                        src={c.image || HERO_MEDIA.salmonDogFood}
-                        alt={c.name}
-                        className="w-full h-full object-cover"
-                      />
-                      <span className="absolute top-2.5 left-2.5 px-2 py-0.5 rounded-md bg-white/90 text-[11px] font-mono font-semibold text-[#303A34]">
-                        #{c.display_order}
-                      </span>
-                      {!c.active && (
-                        <span className="absolute top-2.5 right-2.5 px-2 py-0.5 rounded-md bg-amber-100 text-amber-800 text-[11px] font-semibold">
-                          Hidden
-                        </span>
-                      )}
-                    </div>
-                    <div className="p-4 flex-1 flex flex-col justify-between gap-3">
-                      <div>
-                        <div className="flex items-start justify-between gap-2">
-                          <p className="font-bold text-sm text-[#303A34]">{c.name}</p>
-                          <span className="text-[11px] text-[#8A928C] whitespace-nowrap">
-                            {productCount} {productCount === 1 ? 'item' : 'items'}
-                          </span>
-                        </div>
-                        <p className="text-[11px] font-mono text-[#8A928C] mt-0.5">{c.slug}</p>
-                        {c.description && (
-                          <p className="text-xs text-[#303A34]/75 line-clamp-2 mt-1.5">
-                            {c.description}
-                          </p>
-                        )}
-                      </div>
-                      <div className="flex items-center justify-end gap-2 pt-3 border-t border-[#E5E9E3]">
-                        <button
-                          type="button"
-                          onClick={() => setEditingCategory({ ...c })}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-[#E5E9E3] text-xs font-semibold text-[#285943] hover:bg-[#EEF4ED] transition-colors"
-                        >
-                          <Pencil className="w-3.5 h-3.5" />
-                          Edit
-                        </button>
-                        <button
-                          type="button"
-                          onClick={() => setDeletingCategory(c)}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg border border-red-200 bg-red-50/70 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors"
-                        >
-                          <Trash2 className="w-3.5 h-3.5" />
-                          Delete
-                        </button>
-                      </div>
-                    </div>
-                  </div>
-                );
-              })}
-            </div>
-
-            {editingCategory && (
-              <div
-                className="fixed inset-0 z-50 bg-[#303A34]/50 backdrop-blur-xs flex items-center justify-center p-4"
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="edit-category-title"
-              >
-                <form
-                  onSubmit={handleSaveEditedCategory}
-                  className="bg-white border border-[#E5E9E3] rounded-2xl max-w-2xl w-full max-h-[90vh] overflow-y-auto p-6 space-y-5 shadow-xl"
-                >
-                  <div className="flex items-center justify-between border-b border-[#E5E9E3] pb-3">
-                    <div>
-                      <p className="text-xs font-mono text-[#8A928C]">{editingCategory.id}</p>
-                      <h3 id="edit-category-title" className="text-lg font-bold text-[#303A34]">
-                        Edit Category
-                      </h3>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={() => setEditingCategory(null)}
-                      aria-label="Close edit category modal"
-                      className="p-1.5 rounded-lg text-[#8A928C] hover:bg-[#EEF4ED]"
-                    >
-                      <X className="w-5 h-5" />
-                    </button>
-                  </div>
-
-                  <div className="grid grid-cols-1 sm:grid-cols-3 gap-3">
-                    <div className="sm:col-span-2">
-                      <label className="block text-xs text-[#8A928C] mb-1">Category Name</label>
-                      <input
-                        value={editingCategory.name}
-                        onChange={(e) =>
-                          setEditingCategory({ ...editingCategory, name: e.target.value })
-                        }
-                        className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
-                      />
-                    </div>
-                    <div>
-                      <label className="block text-xs text-[#8A928C] mb-1">Display Order</label>
-                      <input
-                        type="number"
-                        min="1"
-                        value={editingCategory.display_order}
-                        onChange={(e) =>
-                          setEditingCategory({
-                            ...editingCategory,
-                            display_order: Number(e.target.value) || 1,
-                          })
-                        }
-                        className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
-                      />
-                    </div>
-                  </div>
-
-                  <div>
-                    <label className="block text-xs text-[#8A928C] mb-1">Slug</label>
-                    <input
-                      value={editingCategory.slug}
-                      onChange={(e) =>
-                        setEditingCategory({ ...editingCategory, slug: e.target.value })
-                      }
-                      className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm font-mono"
-                    />
-                  </div>
-
-                  <div>
-                    <label className="block text-xs text-[#8A928C] mb-1">Description</label>
-                    <textarea
-                      rows={2}
-                      value={editingCategory.description || ''}
-                      onChange={(e) =>
-                        setEditingCategory({ ...editingCategory, description: e.target.value })
-                      }
-                      className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
-                    />
-                  </div>
-
-                  <CategoryImageField
-                    image={editingCategory.image || ''}
-                    onChange={(nextUrl) =>
-                      setEditingCategory({ ...editingCategory, image: nextUrl })
-                    }
-                    onNotify={pushToast}
-                  />
-
-                  <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-[#E5E9E3]">
-                    <label className="inline-flex items-center gap-2 text-sm">
-                      <input
-                        type="checkbox"
-                        checked={editingCategory.active}
-                        onChange={(e) =>
-                          setEditingCategory({ ...editingCategory, active: e.target.checked })
-                        }
-                        className="accent-[#285943]"
-                      />
-                      Active on Storefront
-                    </label>
-                    <div className="flex flex-wrap items-center gap-2">
-                      <button
-                        type="button"
-                        onClick={() => setDeletingCategory(editingCategory)}
-                        className="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-lg border border-red-200 text-red-700 text-sm font-semibold hover:bg-red-50"
-                      >
-                        <Trash2 className="w-4 h-4" />
-                        Delete
-                      </button>
-                      <button
-                        type="button"
-                        onClick={() => setEditingCategory(null)}
-                        className="px-4 py-2 rounded-lg border border-[#E5E9E3] text-sm font-semibold"
-                      >
-                        Cancel
-                      </button>
-                      <button
-                        type="submit"
-                        disabled={savingCategoryEdit}
-                        className="px-5 py-2 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433] disabled:opacity-50"
-                      >
-                        {savingCategoryEdit ? 'Saving...' : 'Save Changes'}
-                      </button>
-                    </div>
-                  </div>
-                </form>
-              </div>
-            )}
-
-            {deletingCategory && (
-              <div
-                className="fixed inset-0 z-[60] bg-[#303A34]/55 backdrop-blur-xs flex items-center justify-center p-4"
-                role="dialog"
-                aria-modal="true"
-                aria-labelledby="delete-category-title"
-              >
-                <div className="bg-white border border-[#E5E9E3] rounded-2xl max-w-md w-full p-6 space-y-4 shadow-xl">
-                  <div className="flex items-start gap-3">
-                    <div className="w-12 h-12 rounded-xl overflow-hidden border border-[#E5E9E3] bg-[#EEF4ED] shrink-0">
-                      <SafeImage
-                        src={deletingCategory.image || HERO_MEDIA.salmonDogFood}
-                        alt={deletingCategory.name}
-                      />
-                    </div>
-                    <div className="min-w-0">
-                      <p className="text-xs font-mono text-[#8A928C]">{deletingCategory.slug}</p>
-                      <h3 id="delete-category-title" className="text-base font-bold text-[#303A34]">
-                        Delete this category?
-                      </h3>
-                      <p className="text-sm text-[#303A34]/80 mt-0.5 line-clamp-2">
-                        {deletingCategory.name}
-                      </p>
-                    </div>
-                  </div>
-                  <p className="text-xs text-[#8A928C] leading-relaxed">
-                    {(() => {
-                      const linkedCount = products.filter(
-                        (p) => p.category_id === deletingCategory.id,
-                      ).length;
-                      return linkedCount > 0
-                        ? `${linkedCount} product${linkedCount === 1 ? ' is' : 's are'} currently linked to this category. Products will remain in your catalog, and you can reassign their category anytime.`
-                        : 'This removes the category from Admin, the Home page, and Shop category filters.';
-                    })()}
-                  </p>
-                  <div className="flex items-center justify-end gap-2 pt-2">
-                    <button
-                      type="button"
-                      disabled={deletingCategoryBusy}
-                      onClick={() => setDeletingCategory(null)}
-                      className="px-4 py-2 rounded-lg border border-[#E5E9E3] text-sm font-semibold"
-                    >
-                      Cancel
-                    </button>
-                    <button
-                      type="button"
-                      disabled={deletingCategoryBusy}
-                      onClick={() => void handleConfirmDeleteCategory()}
-                      className="px-4 py-2 rounded-lg bg-red-700 text-white text-sm font-semibold hover:bg-red-800 disabled:opacity-50"
-                    >
-                      {deletingCategoryBusy ? 'Deleting...' : 'Delete Category'}
-                    </button>
-                  </div>
-                </div>
-              </div>
-            )}
-          </div>
+          <AdminCategoriesPanel
+            categories={categories}
+            products={products}
+            onRefreshCatalog={refetchCatalog}
+            onNotify={pushToast}
+          />
         )}
 
         {tab === 'brands' && (
@@ -1937,59 +1569,76 @@ export function AdminDashboardPage() {
           </div>
         )}
 
+        {tab === 'bundles' && (
+          <AdminStarterBundlesPanel
+            products={products}
+            starterBundles={starterBundles}
+            formatPrice={formatPrice}
+            onRefreshCatalog={refetchCatalog}
+            onNotify={pushToast}
+          />
+        )}
+
+        {tab === 'showcase_cards' && (
+          <AdminShowcaseCardsPanel
+            showcaseCards={showcaseCards}
+            categories={categories}
+            products={products}
+            onRefreshCatalog={refetchCatalog}
+            onNotify={pushToast}
+          />
+        )}
+
+        {tab === 'hero_slider' && (
+          <AdminHomeSectionsPanel
+            banners={banners}
+            categories={categories}
+            products={products}
+            onRefreshCatalog={refetchCatalog}
+            onNotify={pushToast}
+            lockedPlacement="hero_slide"
+            heroScrollSeconds={settingsDraft.hero_scroll_seconds ?? 3}
+            canEditScrollTiming={staffRole === 'SUPER_ADMIN'}
+            onSaveHeroScrollSeconds={async (seconds) => {
+              const nextSettings: StoreSettings = {
+                ...settingsDraft,
+                hero_scroll_seconds: seconds,
+              };
+              setSettingsDraft(nextSettings);
+              await adminSaveStoreSettings(nextSettings);
+              refetchCatalog();
+            }}
+          />
+        )}
+
+        {tab === 'home_sections' && (
+          <AdminHomeSectionsPanel
+            banners={banners}
+            categories={categories}
+            products={products}
+            onRefreshCatalog={refetchCatalog}
+            onNotify={pushToast}
+            heroScrollSeconds={settingsDraft.hero_scroll_seconds ?? 3}
+            canEditScrollTiming={staffRole === 'SUPER_ADMIN'}
+            onSaveHeroScrollSeconds={async (seconds) => {
+              const nextSettings: StoreSettings = {
+                ...settingsDraft,
+                hero_scroll_seconds: seconds,
+              };
+              setSettingsDraft(nextSettings);
+              await adminSaveStoreSettings(nextSettings);
+              refetchCatalog();
+            }}
+          />
+        )}
+
         {tab === 'orders' && (
-          <div className="bg-white border border-[#E5E9E3] rounded-xl overflow-x-auto">
-            <table className="w-full text-sm text-left">
-              <thead className="bg-[#EEF4ED] text-xs text-[#285943]">
-                <tr>
-                  <th className="px-4 py-3">Order #</th>
-                  <th className="px-4 py-3">Customer</th>
-                  <th className="px-4 py-3 text-right">Total</th>
-                  <th className="px-4 py-3">Payment</th>
-                  <th className="px-4 py-3">Order Status</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-[#E5E9E3] tabular-nums">
-                {orders.length === 0 ? (
-                  <tr>
-                    <td colSpan={5} className="px-4 py-8 text-center text-xs text-[#8A928C]">
-                      No orders recorded in Firestore yet.
-                    </td>
-                  </tr>
-                ) : (
-                  orders.map((order) => (
-                    <tr key={order.id}>
-                      <td className="px-4 py-3 font-mono text-xs font-bold">{order.order_number}</td>
-                      <td className="px-4 py-3 text-xs">{order.customer_snapshot?.email}</td>
-                      <td className="px-4 py-3 text-right font-semibold">{order.currency} {order.total.toFixed(2)}</td>
-                      <td className="px-4 py-3 text-xs">{order.payment_status}</td>
-                      <td className="px-4 py-3">
-                        <select
-                          value={order.order_status}
-                          onChange={async (e) => {
-                            const nextStatus = e.target.value as OrderStatus;
-                            await adminUpdateOrderStatus(
-                              order,
-                              nextStatus,
-                              nextStatus === 'Delivered' ? 'Paid' : order.payment_status,
-                              user.email || 'admin',
-                            );
-                            pushToast(`Updated ${order.order_number} to ${nextStatus}.`);
-                            void loadOperationalData();
-                          }}
-                          className="px-2.5 py-1.5 rounded-lg border border-[#E5E9E3] bg-white text-xs font-semibold"
-                        >
-                          {['Pending', 'Awaiting Payment', 'Confirmed', 'Processing', 'Packed', 'Shipped', 'Out for Delivery', 'Delivered', 'Cancelled', 'Refunded'].map((s) => (
-                            <option key={s} value={s}>{s}</option>
-                          ))}
-                        </select>
-                      </td>
-                    </tr>
-                  ))
-                )}
-              </tbody>
-            </table>
-          </div>
+          <AdminOrdersPanel
+            orders={orders}
+            adminEmail={user.email || 'admin'}
+            onRefreshOrders={loadOperationalData}
+            onNotify={pushToast}
+          />
         )}
 
         {tab === 'inventory' && (
@@ -2223,6 +1872,22 @@ export function AdminDashboardPage() {
               <div>
                 <label className="block text-xs text-[#8A928C] mb-1">Support Email</label>
                 <input type="email" value={settingsDraft.support_email} onChange={(e) => setSettingsDraft({ ...settingsDraft, support_email: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
+              </div>
+              <div>
+                <label className="block text-xs text-[#8A928C] mb-1">Hero Auto-Scroll Timing (Seconds)</label>
+                <input
+                  type="number"
+                  min={1}
+                  max={30}
+                  value={settingsDraft.hero_scroll_seconds ?? 3}
+                  onChange={(e) =>
+                    setSettingsDraft({
+                      ...settingsDraft,
+                      hero_scroll_seconds: Math.max(1, Math.min(30, Number(e.target.value) || 3)),
+                    })
+                  }
+                  className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
               </div>
             </div>
 

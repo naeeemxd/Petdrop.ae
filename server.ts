@@ -14,9 +14,17 @@ import {
 } from './src/data/seedCatalog.ts';
 import type { Product } from './src/types/petdrop.ts';
 import {
+  getProductCategoryIds,
+  normalizeCategorySelection,
+} from './src/utils/catalogHelpers.ts';
+import {
   dispatchOrderNotifications,
   type OrderNotificationPayload,
 } from './src/server/orderNotifications.ts';
+import {
+  isValidTrackingNumber,
+  lookupMaxExTracking,
+} from './src/server/maxexTracking.ts';
 
 dotenv.config();
 
@@ -474,13 +482,20 @@ async function fetchProductFromFirestore(
       })
       .filter((v): v is NonNullable<typeof v> => Boolean(v && v.id));
 
+    const categoryIds = (f.category_ids?.arrayValue?.values || [])
+      .map((v) => v.stringValue || '')
+      .filter(Boolean);
+    const primaryCat = f.category_id?.stringValue || categoryIds[0] || '';
+    const normalizedCats = normalizeCategorySelection(primaryCat, categoryIds);
+
     return {
       id: productId,
       name: f.name?.stringValue || 'PetDrop Product',
       slug: f.slug?.stringValue || productId,
       sku: f.sku?.stringValue || productId,
       brand_id: f.brand_id?.stringValue || '',
-      category_id: f.category_id?.stringValue || '',
+      category_id: normalizedCats.category_id,
+      ...(normalizedCats.category_ids.length > 0 ? { category_ids: normalizedCats.category_ids } : {}),
       pet_type: (f.pet_type?.stringValue as Product['pet_type']) || 'both',
       product_type: (f.product_type?.stringValue as Product['product_type']) || 'food',
       description: f.description?.stringValue || '',
@@ -640,7 +655,7 @@ export function createApp() {
       list = list.filter((p) => p.pet_type === pet || p.pet_type === 'both');
     }
     if (category && category !== 'all') {
-      list = list.filter((p) => p.category_id === category);
+      list = list.filter((p) => getProductCategoryIds(p).includes(category));
     }
     if (type && type !== 'all') {
       list = list.filter((p) => p.product_type === type);
@@ -1189,7 +1204,12 @@ export function createApp() {
         return res.status(400).json({ error: 'invalid_product_payload' });
       }
       deletedProductIds.delete(product.id);
-      runtimeCatalogOverrides.set(product.id, product);
+      const normalizedCats = normalizeCategorySelection(product.category_id, product.category_ids);
+      runtimeCatalogOverrides.set(product.id, {
+        ...product,
+        category_id: normalizedCats.category_id,
+        category_ids: normalizedCats.category_ids,
+      });
       return res.json({ synced: true, id: product.id });
     },
   );
@@ -1514,6 +1534,37 @@ export function createApp() {
     },
   );
 
+  // Live Max Express UAE Delivery Tracking Proxy (Strict Input Validation + Clean JSON Extraction)
+  app.post('/api/v1/tracking/maxex/', rateLimit(25, 60_000), async (req, res) => {
+    const rawTrackingNumber =
+      typeof req.body?.tracking_number === 'string'
+        ? req.body.tracking_number
+        : typeof req.body?.trackingNumber === 'string'
+          ? req.body.trackingNumber
+          : '';
+    const trackingNumber = rawTrackingNumber.trim();
+    if (!isValidTrackingNumber(trackingNumber)) {
+      return res.status(400).json({
+        error: 'invalid_tracking_number',
+        message:
+          'Enter a valid Max Express tracking number (3–40 letters, numbers, hyphens, or underscores).',
+      });
+    }
+
+    try {
+      const result = await lookupMaxExTracking(trackingNumber);
+      return res.json(result);
+    } catch (err) {
+      return res.status(502).json({
+        error: 'courier_lookup_failed',
+        message:
+          err instanceof Error
+            ? err.message
+            : 'Unable to reach Max Express tracking service right now.',
+      });
+    }
+  });
+
   // OpenAPI / Swagger Schema
   app.get('/api/v1/schema/', (_req, res) => {
     res.json({
@@ -1546,6 +1597,9 @@ export function createApp() {
         },
         '/api/v1/maps/reverse-geocode/': {
           post: { summary: 'Reverse geocode coordinates to a structured UAE delivery address' },
+        },
+        '/api/v1/tracking/maxex/': {
+          post: { summary: 'Look up live Max Express UAE shipment summary and milestone history' },
         },
       },
     });

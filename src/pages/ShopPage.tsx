@@ -4,8 +4,92 @@ import { Filter, SlidersHorizontal, X } from 'lucide-react';
 import { AnimatePresence, motion } from 'motion/react';
 import { ProductCard } from '../components/products/ProductCard';
 import { useStore } from '../context/StoreContext';
+import { getProductCategoryIds } from '../utils/catalogHelpers';
 
 const PAGE_SIZE = 9;
+
+const PET_FILTER_OPTIONS = [
+  { id: 'all', label: 'All Pets' },
+  { id: 'dog', label: 'Dogs' },
+  { id: 'cat', label: 'Cats' },
+  { id: 'small_pet', label: 'Small Pets' },
+];
+
+const PRODUCT_TYPE_OPTIONS = [
+  { id: 'all', label: 'All Types' },
+  { id: 'food', label: 'Food' },
+  { id: 'medicine', label: 'Medicines' },
+  { id: 'supplement', label: 'Supplements' },
+  { id: 'grooming', label: 'Grooming' },
+  { id: 'toy', label: 'Toys' },
+  { id: 'accessory', label: 'Accessories' },
+  { id: 'hygiene', label: 'Hygiene' },
+] as const;
+
+const GROUPED_SECTION_ORDER: Array<{
+  type: Exclude<(typeof PRODUCT_TYPE_OPTIONS)[number]['id'], 'all'>;
+  label: string;
+}> = [
+  { type: 'food', label: 'Food' },
+  { type: 'medicine', label: 'Medicines' },
+  { type: 'supplement', label: 'Supplements' },
+  { type: 'grooming', label: 'Grooming' },
+  { type: 'toy', label: 'Toys' },
+  { type: 'accessory', label: 'Accessories' },
+  { type: 'hygiene', label: 'Hygiene' },
+];
+
+const PET_SINGULAR_LABELS: Record<string, string> = {
+  dog: 'Dog',
+  cat: 'Cat',
+  small_pet: 'Small Pet',
+};
+
+const STANDARD_CATEGORY_TO_GROUP: Record<string, (typeof GROUPED_SECTION_ORDER)[number]['type']> = {
+  'cat-dog-food': 'food',
+  'cat-cat-food': 'food',
+  'cat-treats': 'food',
+  'cat-medicines': 'medicine',
+  'cat-vitamins': 'supplement',
+  'cat-supplements': 'supplement',
+  'cat-grooming': 'grooming',
+  'cat-toys': 'toy',
+  'cat-accessories': 'accessory',
+  'cat-hygiene': 'hygiene',
+};
+
+function resolveSectionGroupsForProduct(product: {
+  product_type: string;
+  prescription_required: boolean;
+  category_id: string;
+  category_ids?: string[];
+}): string[] {
+  const catIds = getProductCategoryIds(product);
+  const groups = new Set<string>();
+
+  if (product.prescription_required || product.product_type === 'medicine') {
+    groups.add('medicine');
+  }
+
+  for (const cid of catIds) {
+    const mapped = STANDARD_CATEGORY_TO_GROUP[cid];
+    if (mapped) {
+      groups.add(mapped);
+    } else if (cid) {
+      groups.add(`custom:${cid}`);
+    }
+  }
+
+  const hasStandardCategory = catIds.some((cid) => Boolean(STANDARD_CATEGORY_TO_GROUP[cid]));
+
+  if (groups.size === 0 && product.product_type) {
+    groups.add(product.product_type);
+  } else if (product.product_type && (product.product_type !== 'food' || !hasStandardCategory)) {
+    groups.add(product.product_type);
+  }
+
+  return Array.from(groups);
+}
 
 export function ShopPage() {
   const [searchParams, setSearchParams] = useSearchParams();
@@ -35,6 +119,19 @@ export function ShopPage() {
     setSearchParams(next);
   };
 
+  const resetPetSubfilters = () => {
+    const next = new URLSearchParams(searchParams);
+    next.delete('type');
+    next.delete('category');
+    next.delete('page');
+    setSearchParams(next);
+  };
+
+  const categoryNameMap = useMemo(
+    () => new Map(categories.map((c) => [c.id, c.name.toLowerCase()])),
+    [categories],
+  );
+
   const filtered = useMemo(() => {
     let list = products.filter((p) => p.published);
 
@@ -42,13 +139,13 @@ export function ShopPage() {
       list = list.filter((p) => p.pet_type === selectedPet || p.pet_type === 'both');
     }
     if (selectedCategory !== 'all') {
-      list = list.filter((p) => p.category_id === selectedCategory);
+      list = list.filter((p) => getProductCategoryIds(p).includes(selectedCategory));
     }
     if (selectedBrand !== 'all') {
       list = list.filter((p) => p.brand_id === selectedBrand);
     }
     if (selectedType !== 'all') {
-      list = list.filter((p) => p.product_type === selectedType);
+      list = list.filter((p) => resolveSectionGroupsForProduct(p).includes(selectedType));
     }
     if (offersOnly) {
       list = list.filter((p) => typeof p.compare_at_price === 'number' && p.compare_at_price > p.price);
@@ -68,7 +165,8 @@ export function ShopPage() {
         (p) =>
           p.name.toLowerCase().includes(q) ||
           p.sku.toLowerCase().includes(q) ||
-          p.description.toLowerCase().includes(q),
+          p.description.toLowerCase().includes(q) ||
+          getProductCategoryIds(p).some((cid) => categoryNameMap.get(cid)?.includes(q)),
       );
     }
 
@@ -85,6 +183,7 @@ export function ShopPage() {
     return list;
   }, [
     products,
+    categoryNameMap,
     selectedPet,
     selectedCategory,
     selectedBrand,
@@ -97,20 +196,83 @@ export function ShopPage() {
     sort,
   ]);
 
+  const shouldGroupByCategory =
+    selectedPet !== 'all' &&
+    selectedType === 'all' &&
+    selectedCategory === 'all' &&
+    !searchQuery.trim();
+
+  const groupedSections = useMemo(() => {
+    if (!shouldGroupByCategory) return [];
+    const petPrefix = PET_SINGULAR_LABELS[selectedPet] || '';
+    const buckets = new Map<string, typeof filtered>();
+    for (const item of filtered) {
+      const groupKeys = resolveSectionGroupsForProduct(item);
+      for (const key of groupKeys) {
+        const existing = buckets.get(key);
+        if (existing) {
+          if (!existing.some((p) => p.id === item.id)) existing.push(item);
+        } else {
+          buckets.set(key, [item]);
+        }
+      }
+    }
+
+    const ordered = GROUPED_SECTION_ORDER.map((group) => ({
+      type: group.type as string,
+      filterParamType: group.type as string | null,
+      filterParamCategory: null as string | null,
+      heading: petPrefix ? `${petPrefix} ${group.label}` : group.label,
+      shortLabel: group.label,
+      items: buckets.get(group.type) || [],
+    })).filter((section) => section.items.length > 0);
+
+    for (const cat of categories) {
+      if (cat.active === false || STANDARD_CATEGORY_TO_GROUP[cat.id]) continue;
+      const customItems = buckets.get(`custom:${cat.id}`) || [];
+      if (customItems.length > 0) {
+        ordered.push({
+          type: `custom:${cat.id}`,
+          filterParamType: null,
+          filterParamCategory: cat.id,
+          heading: petPrefix ? `${petPrefix} ${cat.name}` : cat.name,
+          shortLabel: cat.name,
+          items: customItems,
+        });
+      }
+    }
+
+    return ordered;
+  }, [shouldGroupByCategory, selectedPet, filtered, categories]);
+
   const totalPages = Math.max(1, Math.ceil(filtered.length / PAGE_SIZE));
   const paged = filtered.slice((page - 1) * PAGE_SIZE, page * PAGE_SIZE);
   const activeCategoryObj = categories.find((c) => c.id === selectedCategory);
+  const activePetLabel = PET_FILTER_OPTIONS.find((opt) => opt.id === selectedPet && opt.id !== 'all')?.label;
+  const activeTypeLabel = PRODUCT_TYPE_OPTIONS.find((opt) => opt.id === selectedType && opt.id !== 'all')?.label;
+
+  const pageTitle = activeCategoryObj
+    ? activeTypeLabel
+      ? `${activeCategoryObj.name} · ${activeTypeLabel}`
+      : activeCategoryObj.name
+    : searchQuery
+      ? activeTypeLabel
+        ? `Search: "${searchQuery}" · ${activeTypeLabel}`
+        : `Search: "${searchQuery}"`
+      : activePetLabel && activeTypeLabel
+        ? `${activePetLabel} · ${activeTypeLabel}`
+        : activeTypeLabel
+          ? `Pet ${activeTypeLabel}`
+          : activePetLabel
+            ? `${activePetLabel} Essentials`
+            : 'All Pet Essentials';
 
   const FilterSidebar = () => (
     <div className="space-y-6">
       <div>
         <h3 className="text-xs font-semibold text-[#8A928C] mb-2.5">Pet Type</h3>
         <div className="space-y-1.5">
-          {[
-            { id: 'all', label: 'All Pets' },
-            { id: 'dog', label: 'Dogs' },
-            { id: 'cat', label: 'Cats' },
-          ].map((opt) => (
+          {PET_FILTER_OPTIONS.map((opt) => (
             <button
               key={opt.id}
               type="button"
@@ -119,6 +281,26 @@ export function ShopPage() {
                 selectedPet === opt.id
                   ? 'bg-[#285943] text-white font-semibold'
                   : 'hover:bg-[#EEF4ED] text-[#303A34]'
+              }`}
+            >
+              {opt.label}
+            </button>
+          ))}
+        </div>
+      </div>
+
+      <div>
+        <h3 className="text-xs font-semibold text-[#8A928C] mb-2.5">Product Type</h3>
+        <div className="flex flex-wrap gap-1.5">
+          {PRODUCT_TYPE_OPTIONS.map((opt) => (
+            <button
+              key={opt.id}
+              type="button"
+              onClick={() => updateParam('type', opt.id)}
+              className={`px-2.5 py-1.5 rounded-lg text-xs font-medium transition-colors ${
+                selectedType === opt.id
+                  ? 'bg-[#285943] text-white font-semibold'
+                  : 'bg-[#F6F3E9] text-[#303A34] hover:bg-[#EEF4ED]'
               }`}
             >
               {opt.label}
@@ -235,11 +417,13 @@ export function ShopPage() {
       <div className="flex flex-col sm:flex-row sm:items-end justify-between gap-4 pb-4 border-b border-[#E5E9E3]">
         <div>
           <h1 className="text-2xl sm:text-3xl font-bold text-[#303A34]">
-            {activeCategoryObj ? activeCategoryObj.name : searchQuery ? `Search: "${searchQuery}"` : 'All Pet Essentials'}
+            {pageTitle}
           </h1>
           <p className="text-sm text-[#8A928C] mt-1">
             {activeCategoryObj?.description ||
-              'Filter by pet, category, brand, availability, and price.'}
+              (selectedType === 'food'
+                ? 'Showing nutritious pet food items matching your selection.'
+                : 'Filter by pet, type, category, brand, availability, and price.')}
           </p>
         </div>
 
@@ -282,9 +466,12 @@ export function ShopPage() {
 
         <div className="lg:col-span-9 space-y-8">
           {catalogLoading ? (
-            <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+            <div className="flex sm:grid overflow-x-auto sm:overflow-visible snap-x snap-mandatory sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-6 pb-2 sm:pb-0 -mx-4 px-4 sm:mx-0 sm:px-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
               {Array.from({ length: 6 }).map((_, i) => (
-                <div key={i} className="bg-white border border-[#E5E9E3] rounded-xl h-80 animate-pulse" />
+                <div
+                  key={i}
+                  className="w-[calc((100%-12px)/2)] sm:w-auto shrink-0 snap-start bg-white border border-[#E5E9E3] rounded-xl h-64 sm:h-80 animate-pulse"
+                />
               ))}
             </div>
           ) : paged.length === 0 ? (
@@ -301,21 +488,130 @@ export function ShopPage() {
                 Clear Filters
               </button>
             </div>
-          ) : (
-            <motion.div
-              key={`${selectedPet}:${selectedCategory}:${selectedBrand}:${sort}:${page}:${searchQuery}`}
-              initial={{ opacity: 0.92, y: 6 }}
-              animate={{ opacity: 1, y: 0 }}
-              transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
-              className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6"
-            >
-              {paged.map((p) => (
-                <ProductCard key={p.id} product={p} />
+          ) : shouldGroupByCategory ? (
+            <div data-testid="shop-grouped-sections" className="space-y-8">
+              {/* Quick Category Section Pills */}
+              {groupedSections.length > 1 && (
+                <div className="flex items-center gap-2 overflow-x-auto pb-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
+                  <span className="px-3 py-1.5 rounded-lg bg-[#285943] text-white text-xs font-bold whitespace-nowrap shrink-0">
+                    All Categories
+                  </span>
+                  {groupedSections.map((section) => (
+                    <button
+                      key={`pill-${section.type}`}
+                      type="button"
+                      onClick={() => {
+                        if (section.filterParamCategory) {
+                          updateParam('category', section.filterParamCategory);
+                        } else if (section.filterParamType) {
+                          updateParam('type', section.filterParamType);
+                        }
+                      }}
+                      className="px-3 py-1.5 rounded-lg bg-white border border-[#E5E9E3] text-[#303A34] hover:border-[#285943] text-xs font-semibold whitespace-nowrap shrink-0 transition-colors"
+                    >
+                      {section.shortLabel} ({section.items.length})
+                    </button>
+                  ))}
+                </div>
+              )}
+
+              {groupedSections.map((section, idx) => (
+                <section
+                  key={section.type}
+                  data-testid={`shop-group-${section.type}`}
+                  aria-labelledby={`shop-group-heading-${section.type}`}
+                  className="space-y-3"
+                >
+                  <div className="flex items-end justify-between gap-3 border-b border-[#E5E9E3] pb-2">
+                    <div className="flex items-baseline gap-2">
+                      <h2
+                        id={`shop-group-heading-${section.type}`}
+                        className="text-lg sm:text-xl font-extrabold text-[#1F4A38]"
+                      >
+                        {section.heading}
+                      </h2>
+                      <span className="text-xs font-semibold text-[#8A928C] tabular-nums">
+                        ({section.items.length})
+                      </span>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        if (section.filterParamCategory) {
+                          updateParam('category', section.filterParamCategory);
+                        } else if (section.filterParamType) {
+                          updateParam('type', section.filterParamType);
+                        }
+                      }}
+                      className="text-xs font-semibold text-[#285943] hover:underline whitespace-nowrap"
+                    >
+                      View only →
+                    </button>
+                  </div>
+
+                  {section.items.length > 2 && (
+                    <p className="sm:hidden text-[11px] font-medium text-[#8A928C]">
+                      Swipe horizontally to browse more →
+                    </p>
+                  )}
+
+                  <div
+                    data-testid={idx === 0 ? 'shop-products-track' : undefined}
+                    className="flex sm:grid overflow-x-auto sm:overflow-visible snap-x snap-mandatory sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-6 pb-2 sm:pb-0 -mx-4 px-4 sm:mx-0 sm:px-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+                  >
+                    {section.items.map((p) => (
+                      <div
+                        key={p.id}
+                        className="w-[calc((100%-12px)/2)] sm:w-auto shrink-0 snap-start flex"
+                      >
+                        <ProductCard product={p} />
+                      </div>
+                    ))}
+                  </div>
+                </section>
               ))}
-            </motion.div>
+            </div>
+          ) : (
+            <div className="space-y-2">
+              {selectedPet !== 'all' &&
+                !searchQuery.trim() &&
+                (selectedType !== 'all' || selectedCategory !== 'all') && (
+                  <div className="flex items-center gap-2 pb-1">
+                    <button
+                      type="button"
+                      onClick={resetPetSubfilters}
+                      className="px-3 py-1.5 rounded-lg bg-[#EEF4ED] hover:bg-[#DDE9DA] text-[#1F4A38] text-xs font-semibold transition-colors"
+                    >
+                      ← All {PET_SINGULAR_LABELS[selectedPet] || 'Pet'} Categories
+                    </button>
+                  </div>
+                )}
+              {paged.length > 2 && (
+                <p className="sm:hidden text-[11px] font-medium text-[#8A928C]">
+                  Swipe horizontally to browse more items →
+                </p>
+              )}
+              <motion.div
+                key={`${selectedPet}:${selectedCategory}:${selectedBrand}:${selectedType}:${sort}:${page}:${searchQuery}`}
+                data-testid="shop-products-track"
+                initial={{ opacity: 0.92, y: 6 }}
+                animate={{ opacity: 1, y: 0 }}
+                transition={{ duration: 0.2, ease: [0.16, 1, 0.3, 1] }}
+                className="flex sm:grid overflow-x-auto sm:overflow-visible snap-x snap-mandatory sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-6 pb-2 sm:pb-0 -mx-4 px-4 sm:mx-0 sm:px-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden"
+              >
+                {paged.map((p) => (
+                  <div
+                    key={p.id}
+                    className="w-[calc((100%-12px)/2)] sm:w-auto shrink-0 snap-start flex"
+                  >
+                    <ProductCard product={p} />
+                  </div>
+                ))}
+              </motion.div>
+            </div>
           )}
 
-          {totalPages > 1 && (
+          {!shouldGroupByCategory && totalPages > 1 && (
             <div className="flex items-center justify-center gap-2">
               {Array.from({ length: totalPages }).map((_, idx) => {
                 const pageNum = idx + 1;

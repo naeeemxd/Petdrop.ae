@@ -67,6 +67,7 @@ export interface Product {
   sku: string;
   brand_id: string;
   category_id: string;
+  category_ids?: string[];
   pet_type: PetType;
   product_type: ProductType;
   description: string;
@@ -90,6 +91,8 @@ export interface Product {
   updated_at?: unknown;
 }
 
+export type CategoryCardTheme = 'amber' | 'forest' | 'sage' | 'sand';
+
 export interface Category {
   id: string;
   name: string;
@@ -99,6 +102,9 @@ export interface Category {
   parent_id?: string;
   display_order: number;
   active: boolean;
+  card_subtitle?: string;
+  card_cta_label?: string;
+  card_theme?: CategoryCardTheme;
 }
 
 export interface Brand {
@@ -138,6 +144,8 @@ export interface CustomerAddress {
   apartment?: string;
   postal_code?: string;
   delivery_instructions?: string;
+  lat?: number;
+  lng?: number;
   is_default: boolean;
 }
 
@@ -173,6 +181,8 @@ export interface Order {
   order_status: OrderStatus;
   prescription_status: PrescriptionStatus;
   prescription_id?: string;
+  tracking_number?: string;
+  courier_name?: string;
   server_signature: string;
   timeline: OrderTimelineEntry[];
   created_at?: unknown;
@@ -224,14 +234,55 @@ export interface Prescription {
   updated_at?: unknown;
 }
 
+export type BannerPlacement =
+  | 'hero_slide'
+  | 'announcement'
+  | 'weekly_deals'
+  | 'subscribe_save'
+  | 'homepage_promo'
+  | 'pet_care_tip'
+  | 'section_marker';
+
 export interface Banner {
   id: string;
-  placement: 'announcement' | 'homepage_promo';
+  placement: BannerPlacement;
   headline: string;
   description?: string;
   cta_label?: string;
   destination_url?: string;
   image?: string;
+  display_order?: number;
+  secondary_cta_enabled?: boolean;
+  active: boolean;
+}
+
+export interface StarterBundle {
+  id: string;
+  title: string;
+  slug: string;
+  pet_type: PetType;
+  product_ids: string[];
+  bundle_price: number;
+  compare_at_price: number;
+  description?: string;
+  image?: string;
+  display_order: number;
+  active: boolean;
+}
+
+export type ShowcaseCardTheme = 'amber' | 'forest';
+export type ShowcaseCardDomeSide = 'left' | 'right';
+
+export interface ShowcaseCard {
+  id: string;
+  title: string;
+  subtitle?: string;
+  cta_label: string;
+  destination_url: string;
+  theme: ShowcaseCardTheme;
+  dome_side: ShowcaseCardDomeSide;
+  images: string[];
+  display_order: number;
   active: boolean;
 }
 
@@ -251,6 +302,7 @@ export interface StoreSettings {
   support_phone: string;
   default_country: string;
   emirates: string[];
+  hero_scroll_seconds?: number;
 }
 
 export interface AdminMember {

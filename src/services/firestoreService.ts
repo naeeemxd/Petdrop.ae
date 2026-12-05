@@ -24,6 +24,8 @@ import {
   SEED_COUPONS,
   SEED_PRODUCTS,
   SEED_REVIEWS,
+  SEED_SHOWCASE_CARDS,
+  SEED_STARTER_BUNDLES,
 } from '../data/seedCatalog';
 import {
   BOOTSTRAP_ADMIN_EMAIL,
@@ -31,6 +33,7 @@ import {
   db,
   handleFirestoreError,
 } from '../firebase/client';
+import { isSafeStorefrontUrl, normalizeCategorySelection } from '../utils/catalogHelpers';
 import type {
   AdminMember,
   Banner,
@@ -47,7 +50,9 @@ import type {
   PrescriptionStatus,
   Product,
   Review,
+  ShowcaseCard,
   StaffRole,
+  StarterBundle,
   StoreSettings,
 } from '../types/petdrop';
 
@@ -98,6 +103,9 @@ function stripUndefined<T extends Record<string, unknown>>(obj: T): Record<strin
 const DELETED_SEED_IDS_KEY = 'petdrop_deleted_seed_ids_v1';
 const DELETED_CAT_IDS_KEY = 'petdrop_deleted_cat_ids_v1';
 const DELETED_BRAND_IDS_KEY = 'petdrop_deleted_brand_ids_v1';
+const DELETED_BUNDLE_IDS_KEY = 'petdrop_deleted_bundle_ids_v1';
+const DELETED_SHOWCASE_IDS_KEY = 'petdrop_deleted_showcase_ids_v1';
+const DELETED_BANNER_IDS_KEY = 'petdrop_deleted_banner_ids_v1';
 
 function readIdSet(key: string): Set<string> {
   try {
@@ -142,11 +150,38 @@ function markBrandIdDeleted(brandId: string) {
   addIdToSet(DELETED_BRAND_IDS_KEY, brandId);
 }
 
+function getDeletedBundleIds(): Set<string> {
+  return readIdSet(DELETED_BUNDLE_IDS_KEY);
+}
+
+function markBundleIdDeleted(bundleId: string) {
+  addIdToSet(DELETED_BUNDLE_IDS_KEY, bundleId);
+}
+
+function getDeletedShowcaseIds(): Set<string> {
+  return readIdSet(DELETED_SHOWCASE_IDS_KEY);
+}
+
+function markShowcaseIdDeleted(cardId: string) {
+  addIdToSet(DELETED_SHOWCASE_IDS_KEY, cardId);
+}
+
+function getDeletedBannerIds(): Set<string> {
+  return readIdSet(DELETED_BANNER_IDS_KEY);
+}
+
+function markBannerIdDeleted(bannerId: string) {
+  addIdToSet(DELETED_BANNER_IDS_KEY, bannerId);
+}
+
 function clearDeletedSeedIds() {
   try {
     localStorage.removeItem(DELETED_SEED_IDS_KEY);
     localStorage.removeItem(DELETED_CAT_IDS_KEY);
     localStorage.removeItem(DELETED_BRAND_IDS_KEY);
+    localStorage.removeItem(DELETED_BUNDLE_IDS_KEY);
+    localStorage.removeItem(DELETED_SHOWCASE_IDS_KEY);
+    localStorage.removeItem(DELETED_BANNER_IDS_KEY);
   } catch {
     // ignore storage failures
   }
@@ -195,10 +230,38 @@ export async function seedCatalogToFirestore(actorUid: string, actorEmail: strin
         updated_at: serverTimestamp(),
       });
     }
+    batch.set(doc(db, 'banners', 'banner-home-sections-sync'), {
+      placement: 'section_marker',
+      headline: 'Home sections synced',
+      active: true,
+      updated_at: serverTimestamp(),
+    });
+    batch.set(doc(db, 'banners', 'banner-hero-slides-sync'), {
+      placement: 'section_marker',
+      headline: 'Hero slides synced',
+      active: true,
+      updated_at: serverTimestamp(),
+    });
     for (const coupon of SEED_COUPONS) {
       const { id: couponId, ...couponData } = coupon;
       batch.set(doc(db, 'coupons', couponId), {
         ...stripUndefined(couponData),
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    }
+    for (const bundle of SEED_STARTER_BUNDLES) {
+      const { id: bundleId, ...bundleData } = bundle;
+      batch.set(doc(db, 'bundles', bundleId), {
+        ...stripUndefined(bundleData),
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    }
+    for (const card of SEED_SHOWCASE_CARDS) {
+      const { id: cardId, ...cardData } = card;
+      batch.set(doc(db, 'showcase_cards', cardId), {
+        ...stripUndefined(cardData),
         created_at: serverTimestamp(),
         updated_at: serverTimestamp(),
       });
@@ -234,11 +297,22 @@ export async function fetchStorefrontData(includeUnpublished = false) {
     const brandsQuery = includeUnpublished
       ? query(collection(db, 'brands'))
       : query(collection(db, 'brands'), where('active', '==', true));
-    const [prodSnap, catSnap, brandSnap, bannerSnap, settingsSnap, reviewSnap] = await Promise.all([
+    const bundlesQuery = includeUnpublished
+      ? query(collection(db, 'bundles'))
+      : query(collection(db, 'bundles'), where('active', '==', true));
+    const showcaseQuery = includeUnpublished
+      ? query(collection(db, 'showcase_cards'))
+      : query(collection(db, 'showcase_cards'), where('active', '==', true));
+    const bannersQuery = includeUnpublished
+      ? query(collection(db, 'banners'))
+      : query(collection(db, 'banners'), where('active', '==', true));
+    const [prodSnap, catSnap, brandSnap, bundleSnap, showcaseSnap, bannerSnap, settingsSnap, reviewSnap] = await Promise.all([
       getDocs(productsQuery),
       getDocs(categoriesQuery),
       getDocs(brandsQuery),
-      getDocs(query(collection(db, 'banners'), where('active', '==', true))),
+      getDocs(bundlesQuery),
+      getDocs(showcaseQuery),
+      getDocs(bannersQuery),
       getDoc(doc(db, 'settings', 'store')),
       getDocs(query(collection(db, 'reviews'), where('approved', '==', true), limit(30))),
     ]);
@@ -276,8 +350,23 @@ export async function fetchStorefrontData(includeUnpublished = false) {
     const firestoreCategories = catSnap.docs.map((d) => {
       const raw = { id: d.id, ...(d.data() as Omit<Category, 'id'>) };
       const seedCat = seedCategoriesById.get(raw.id);
-      if (seedCat && (!raw.image || legacySharedPaths.has(raw.image))) {
-        return { ...raw, image: seedCat.image };
+      if (seedCat) {
+        const nextImage = !raw.image || legacySharedPaths.has(raw.image) ? seedCat.image : raw.image;
+        const needsCardDefaults =
+          raw.card_theme === undefined &&
+          raw.card_subtitle === undefined &&
+          raw.card_cta_label === undefined;
+        return {
+          ...raw,
+          image: nextImage,
+          ...(needsCardDefaults
+            ? {
+                card_theme: seedCat.card_theme,
+                card_subtitle: seedCat.card_subtitle,
+                card_cta_label: seedCat.card_cta_label,
+              }
+            : {}),
+        };
       }
       return raw;
     });
@@ -348,9 +437,126 @@ export async function fetchStorefrontData(includeUnpublished = false) {
       brands = firestoreBrands;
     }
 
-    const banners = bannerSnap.empty
-      ? SEED_BANNERS
-      : bannerSnap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Banner, 'id'>) }));
+    const deletedBundleIds = getDeletedBundleIds();
+    const firestoreBundles = bundleSnap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<StarterBundle, 'id'>),
+    }));
+    let starterBundles: StarterBundle[];
+    if (!hasSeededCatalog) {
+      const mergedBundleMap = new Map<string, StarterBundle>();
+      for (const sb of SEED_STARTER_BUNDLES) {
+        if (!deletedBundleIds.has(sb.id)) {
+          mergedBundleMap.set(sb.id, sb);
+        }
+      }
+      for (const fb of firestoreBundles) {
+        mergedBundleMap.set(fb.id, fb);
+      }
+      const combinedBundles = Array.from(mergedBundleMap.values());
+      starterBundles = (includeUnpublished
+        ? combinedBundles
+        : combinedBundles.filter((b) => b.active !== false)
+      ).sort((a, b) => a.display_order - b.display_order || a.title.localeCompare(b.title));
+    } else {
+      starterBundles = firestoreBundles.sort(
+        (a, b) => a.display_order - b.display_order || a.title.localeCompare(b.title),
+      );
+    }
+
+    const deletedShowcaseIds = getDeletedShowcaseIds();
+    const firestoreShowcaseCards = showcaseSnap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<ShowcaseCard, 'id'>),
+    }));
+    let showcaseCards: ShowcaseCard[];
+    if (!hasSeededCatalog || showcaseSnap.empty) {
+      const mergedShowcaseMap = new Map<string, ShowcaseCard>();
+      for (const sc of SEED_SHOWCASE_CARDS) {
+        if (!deletedShowcaseIds.has(sc.id)) {
+          mergedShowcaseMap.set(sc.id, sc);
+        }
+      }
+      for (const fc of firestoreShowcaseCards) {
+        mergedShowcaseMap.set(fc.id, fc);
+      }
+      const combinedShowcase = Array.from(mergedShowcaseMap.values());
+      showcaseCards = (includeUnpublished
+        ? combinedShowcase
+        : combinedShowcase.filter((c) => c.active !== false)
+      ).sort((a, b) => a.display_order - b.display_order || a.title.localeCompare(b.title));
+    } else {
+      showcaseCards = firestoreShowcaseCards.sort(
+        (a, b) => a.display_order - b.display_order || a.title.localeCompare(b.title),
+      );
+    }
+
+    const deletedBannerIds = getDeletedBannerIds();
+    const rawFirestoreBanners = bannerSnap.docs.map((d) => ({
+      id: d.id,
+      ...(d.data() as Omit<Banner, 'id'>),
+    }));
+    const homeSectionsSynced =
+      rawFirestoreBanners.some((b) => b.id === 'banner-home-sections-sync') ||
+      rawFirestoreBanners.some(
+        (b) =>
+          b.placement === 'weekly_deals' ||
+          b.placement === 'subscribe_save' ||
+          b.placement === 'pet_care_tip',
+      );
+    const heroSlidesSynced =
+      rawFirestoreBanners.some((b) => b.id === 'banner-hero-slides-sync') ||
+      rawFirestoreBanners.some((b) => b.placement === 'hero_slide');
+    const firestoreBanners = rawFirestoreBanners.filter(
+      (b) => b.placement !== 'section_marker',
+    );
+
+    let banners: Banner[];
+    if (!hasSeededCatalog || !homeSectionsSynced) {
+      const mergedBannerMap = new Map<string, Banner>();
+      for (const sb of SEED_BANNERS) {
+        if (!deletedBannerIds.has(sb.id)) {
+          mergedBannerMap.set(sb.id, sb);
+        }
+      }
+      for (const fb of firestoreBanners) {
+        mergedBannerMap.set(fb.id, fb);
+      }
+      const combinedBanners = Array.from(mergedBannerMap.values());
+      banners = (includeUnpublished
+        ? combinedBanners
+        : combinedBanners.filter((b) => b.active !== false)
+      ).sort(
+        (a, b) =>
+          (a.display_order ?? 99) - (b.display_order ?? 99) ||
+          a.headline.localeCompare(b.headline),
+      );
+    } else if (!heroSlidesSynced) {
+      const mergedBannerMap = new Map<string, Banner>();
+      for (const sb of SEED_BANNERS) {
+        if (sb.placement === 'hero_slide' && !deletedBannerIds.has(sb.id)) {
+          mergedBannerMap.set(sb.id, sb);
+        }
+      }
+      for (const fb of firestoreBanners) {
+        mergedBannerMap.set(fb.id, fb);
+      }
+      const combinedBanners = Array.from(mergedBannerMap.values());
+      banners = (includeUnpublished
+        ? combinedBanners
+        : combinedBanners.filter((b) => b.active !== false)
+      ).sort(
+        (a, b) =>
+          (a.display_order ?? 99) - (b.display_order ?? 99) ||
+          a.headline.localeCompare(b.headline),
+      );
+    } else {
+      banners = firestoreBanners.sort(
+        (a, b) =>
+          (a.display_order ?? 99) - (b.display_order ?? 99) ||
+          a.headline.localeCompare(b.headline),
+      );
+    }
 
     const rawSettings = settingsSnap.exists()
       ? (settingsSnap.data() as StoreSettings)
@@ -372,6 +578,8 @@ export async function fetchStorefrontData(includeUnpublished = false) {
       products,
       categories,
       brands,
+      starterBundles,
+      showcaseCards,
       banners,
       settings,
       reviews,
@@ -383,6 +591,8 @@ export async function fetchStorefrontData(includeUnpublished = false) {
       products: SEED_PRODUCTS,
       categories: SEED_CATEGORIES,
       brands: SEED_BRANDS,
+      starterBundles: SEED_STARTER_BUNDLES,
+      showcaseCards: SEED_SHOWCASE_CARDS,
       banners: SEED_BANNERS,
       settings: DEFAULT_STORE_SETTINGS,
       reviews: SEED_REVIEWS,
@@ -790,7 +1000,16 @@ export async function adminUpsertProduct(product: Product, isNew: boolean) {
   const ref = doc(db, 'products', product.id);
   const { created_at: _c, updated_at: _u, id: _id, ...rawRest } = product;
   const cleanVariants = (rawRest.variants || []).map((v) => stripUndefined({ ...v }));
-  const cleanRest = stripUndefined({ ...rawRest, variants: cleanVariants });
+  const { category_id, category_ids } = normalizeCategorySelection(
+    rawRest.category_id,
+    rawRest.category_ids,
+  );
+  const cleanRest = stripUndefined({
+    ...rawRest,
+    category_id: category_id.slice(0, 128),
+    category_ids: category_ids.map((cid) => cid.slice(0, 128)),
+    variants: cleanVariants,
+  });
   try {
     if (isNew) {
       await setDoc(ref, {
@@ -839,10 +1058,62 @@ export async function adminUpdateOrderStatus(
       order_status: newStatus,
       payment_status: paymentStatus,
       timeline: [
-        ...(order.timeline || []),
+        ...(order.timeline || []).slice(-29),
         {
           status: newStatus,
           note: `Updated to ${newStatus} (Payment: ${paymentStatus}) by staff.`,
+          timestamp: new Date().toISOString(),
+          actor: actorEmail,
+        },
+      ],
+      updated_at: serverTimestamp(),
+    });
+  } catch (err) {
+    handleFirestoreError(err, OperationType.UPDATE, `orders/${order.id}`);
+  }
+}
+
+export async function adminUpdateOrderTracking(
+  order: Order,
+  trackingNumber: string,
+  courierName = 'Max Express UAE',
+  actorEmail = 'staff',
+) {
+  const cleanTracking = trackingNumber.trim();
+  const cleanCourier = courierName.trim() || 'Max Express UAE';
+  if (cleanTracking && !/^[A-Za-z0-9_-]{3,40}$/.test(cleanTracking)) {
+    throw new Error(
+      'Tracking ID must be 3–40 letters, numbers, hyphens, or underscores.',
+    );
+  }
+
+  try {
+    if (!cleanTracking) {
+      await updateDoc(doc(db, 'orders', order.id), {
+        tracking_number: deleteField(),
+        courier_name: deleteField(),
+        timeline: [
+          ...(order.timeline || []).slice(-29),
+          {
+            status: order.order_status,
+            note: 'Courier tracking ID cleared by staff.',
+            timestamp: new Date().toISOString(),
+            actor: actorEmail,
+          },
+        ],
+        updated_at: serverTimestamp(),
+      });
+      return;
+    }
+
+    await updateDoc(doc(db, 'orders', order.id), {
+      tracking_number: cleanTracking,
+      courier_name: cleanCourier.slice(0, 80),
+      timeline: [
+        ...(order.timeline || []).slice(-29),
+        {
+          status: order.order_status,
+          note: `${cleanCourier} tracking #${cleanTracking} assigned by staff.`,
           timestamp: new Date().toISOString(),
           actor: actorEmail,
         },
@@ -916,9 +1187,15 @@ export async function adminAdjustStock(
 }
 
 export async function adminSaveStoreSettings(settings: StoreSettings) {
+  const clampedScrollSec = Number.isFinite(Number(settings.hero_scroll_seconds))
+    ? Math.max(1, Math.min(30, Math.round(Number(settings.hero_scroll_seconds))))
+    : 3;
   try {
     await setDoc(doc(db, 'settings', 'store'), {
-      ...settings,
+      ...stripUndefined({
+        ...settings,
+        hero_scroll_seconds: clampedScrollSec,
+      }),
       updated_at: serverTimestamp(),
     });
   } catch (err) {
@@ -965,15 +1242,22 @@ export async function adminUpsertCategory(cat: Category, isNew: boolean) {
     created_at?: unknown;
     updated_at?: unknown;
   };
+  const allowedThemes: NonNullable<Category['card_theme']>[] = ['amber', 'forest', 'sage', 'sand'];
   const sanitized = {
     ...rawRest,
-    name: rawRest.name.trim(),
-    slug: rawRest.slug.trim().toLowerCase(),
-    description: rawRest.description?.trim() ? rawRest.description.trim() : undefined,
+    name: rawRest.name.trim().slice(0, 100),
+    slug: rawRest.slug.trim().toLowerCase().slice(0, 100),
+    description: rawRest.description?.trim() ? rawRest.description.trim().slice(0, 600) : undefined,
     image: rawRest.image?.trim() ? rawRest.image.trim().slice(0, 500) : undefined,
-    parent_id: rawRest.parent_id?.trim() ? rawRest.parent_id.trim() : undefined,
+    parent_id: rawRest.parent_id?.trim() ? rawRest.parent_id.trim().slice(0, 128) : undefined,
     display_order: Number.isFinite(Number(rawRest.display_order)) ? Number(rawRest.display_order) : 1,
     active: Boolean(rawRest.active),
+    card_subtitle: rawRest.card_subtitle?.trim() ? rawRest.card_subtitle.trim().slice(0, 80) : undefined,
+    card_cta_label: rawRest.card_cta_label?.trim() ? rawRest.card_cta_label.trim().slice(0, 32) : undefined,
+    card_theme:
+      rawRest.card_theme && allowedThemes.includes(rawRest.card_theme)
+        ? rawRest.card_theme
+        : undefined,
   };
   const cleanRest = stripUndefined(sanitized);
   try {
@@ -997,6 +1281,9 @@ export async function adminUpsertCategory(cat: Category, isNew: boolean) {
           ...(sanitized.description === undefined ? { description: deleteField() } : {}),
           ...(sanitized.image === undefined ? { image: deleteField() } : {}),
           ...(sanitized.parent_id === undefined ? { parent_id: deleteField() } : {}),
+          ...(sanitized.card_subtitle === undefined ? { card_subtitle: deleteField() } : {}),
+          ...(sanitized.card_cta_label === undefined ? { card_cta_label: deleteField() } : {}),
+          ...(sanitized.card_theme === undefined ? { card_theme: deleteField() } : {}),
           updated_at: serverTimestamp(),
         });
       }
@@ -1067,6 +1354,265 @@ export async function adminDeleteBrand(brandId: string) {
     markBrandIdDeleted(brandId);
   } catch (err) {
     handleFirestoreError(err, OperationType.DELETE, `brands/${brandId}`);
+  }
+}
+
+export async function adminUpsertStarterBundle(bundle: StarterBundle, isNew: boolean) {
+  const ref = doc(db, 'bundles', bundle.id);
+  const { id: _id, created_at: _c, updated_at: _u, ...rawRest } = bundle as StarterBundle & {
+    created_at?: unknown;
+    updated_at?: unknown;
+  };
+  const productIds = Array.from(
+    new Set((rawRest.product_ids || []).map((pid) => pid.trim()).filter(Boolean)),
+  ).slice(0, 10);
+  const sanitized = {
+    ...rawRest,
+    title: rawRest.title.trim().slice(0, 120),
+    slug: rawRest.slug.trim().toLowerCase().slice(0, 140),
+    product_ids: productIds,
+    bundle_price: Math.max(0, Number(rawRest.bundle_price) || 0),
+    compare_at_price: Math.max(0, Number(rawRest.compare_at_price) || 0),
+    description: rawRest.description?.trim() ? rawRest.description.trim().slice(0, 500) : undefined,
+    image: rawRest.image?.trim() ? rawRest.image.trim().slice(0, 500) : undefined,
+    display_order: Number.isFinite(Number(rawRest.display_order)) ? Number(rawRest.display_order) : 1,
+    active: Boolean(rawRest.active),
+  };
+  const cleanRest = stripUndefined(sanitized);
+  try {
+    if (isNew) {
+      await setDoc(ref, {
+        ...cleanRest,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    } else {
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        await setDoc(ref, {
+          ...cleanRest,
+          created_at: serverTimestamp(),
+          updated_at: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(ref, {
+          ...cleanRest,
+          ...(sanitized.description === undefined ? { description: deleteField() } : {}),
+          ...(sanitized.image === undefined ? { image: deleteField() } : {}),
+          updated_at: serverTimestamp(),
+        });
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `bundles/${bundle.id}`);
+  }
+}
+
+export async function adminDeleteStarterBundle(bundleId: string) {
+  try {
+    await deleteDoc(doc(db, 'bundles', bundleId));
+    markBundleIdDeleted(bundleId);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `bundles/${bundleId}`);
+  }
+}
+
+export async function adminUpsertShowcaseCard(card: ShowcaseCard, isNew: boolean) {
+  const safeUrl = card.destination_url.trim();
+  if (!isSafeStorefrontUrl(safeUrl, 300)) {
+    throw new Error('Destination URL must start with /, https://, or http://.');
+  }
+  const cleanImages = (card.images || [])
+    .map((u) => u.trim().slice(0, 500))
+    .filter((u) => isSafeStorefrontUrl(u, 500))
+    .slice(0, 3);
+  if (cleanImages.length === 0) {
+    throw new Error('Please choose or upload at least 1 valid showcase image.');
+  }
+
+  const ref = doc(db, 'showcase_cards', card.id);
+  const { id: _id, created_at: _c, updated_at: _u, ...rawRest } = card as ShowcaseCard & {
+    created_at?: unknown;
+    updated_at?: unknown;
+  };
+  const sanitized = {
+    title: rawRest.title.trim().slice(0, 80),
+    subtitle: rawRest.subtitle?.trim() ? rawRest.subtitle.trim().slice(0, 100) : undefined,
+    cta_label: rawRest.cta_label.trim().slice(0, 40),
+    destination_url: safeUrl.slice(0, 300),
+    theme: rawRest.theme === 'forest' ? 'forest' : 'amber',
+    dome_side: rawRest.dome_side === 'right' ? 'right' : 'left',
+    images: cleanImages,
+    display_order: Number.isFinite(Number(rawRest.display_order)) ? Number(rawRest.display_order) : 1,
+    active: Boolean(rawRest.active),
+  };
+  const cleanRest = stripUndefined(sanitized);
+  try {
+    if (isNew) {
+      await setDoc(ref, {
+        ...cleanRest,
+        created_at: serverTimestamp(),
+        updated_at: serverTimestamp(),
+      });
+    } else {
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        await setDoc(ref, {
+          ...cleanRest,
+          created_at: serverTimestamp(),
+          updated_at: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(ref, {
+          ...cleanRest,
+          ...(sanitized.subtitle === undefined ? { subtitle: deleteField() } : {}),
+          updated_at: serverTimestamp(),
+        });
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `showcase_cards/${card.id}`);
+  }
+}
+
+export async function adminDeleteShowcaseCard(cardId: string) {
+  try {
+    await deleteDoc(doc(db, 'showcase_cards', cardId));
+    markShowcaseIdDeleted(cardId);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `showcase_cards/${cardId}`);
+  }
+}
+
+async function ensureHomeSectionsMarkerAndDefaults(skipBannerId: string) {
+  const homeMarkerRef = doc(db, 'banners', 'banner-home-sections-sync');
+  const heroMarkerRef = doc(db, 'banners', 'banner-hero-slides-sync');
+  const [homeMarkerSnap, heroMarkerSnap] = await Promise.all([
+    getDoc(homeMarkerRef),
+    getDoc(heroMarkerRef),
+  ]);
+  if (homeMarkerSnap.exists() && heroMarkerSnap.exists()) return;
+
+  const existingSnap = await getDocs(collection(db, 'banners'));
+  const existingIds = new Set(existingSnap.docs.map((d) => d.id));
+  const deletedBannerIds = getDeletedBannerIds();
+
+  const batch = writeBatch(db);
+  for (const sb of SEED_BANNERS) {
+    const shouldCheck = !homeMarkerSnap.exists() || sb.placement === 'hero_slide';
+    if (
+      shouldCheck &&
+      sb.id !== skipBannerId &&
+      !existingIds.has(sb.id) &&
+      !deletedBannerIds.has(sb.id)
+    ) {
+      const { id: sbId, ...sbData } = sb;
+      batch.set(doc(db, 'banners', sbId), {
+        ...stripUndefined(sbData),
+        updated_at: serverTimestamp(),
+      });
+    }
+  }
+  if (!homeMarkerSnap.exists()) {
+    batch.set(homeMarkerRef, {
+      placement: 'section_marker',
+      headline: 'Home sections synced',
+      active: true,
+      updated_at: serverTimestamp(),
+    });
+  }
+  if (!heroMarkerSnap.exists()) {
+    batch.set(heroMarkerRef, {
+      placement: 'section_marker',
+      headline: 'Hero slides synced',
+      active: true,
+      updated_at: serverTimestamp(),
+    });
+  }
+  await batch.commit();
+}
+
+export async function adminUpsertBanner(banner: Banner, isNew: boolean) {
+  const trimmedHeadline = banner.headline.trim().slice(0, 160);
+  if (trimmedHeadline.length < 2) {
+    throw new Error('Headline must be at least 2 characters.');
+  }
+  if (banner.destination_url?.trim() && !isSafeStorefrontUrl(banner.destination_url, 300)) {
+    throw new Error('Destination URL must start with /, https://, or http://.');
+  }
+  if (banner.image?.trim() && !isSafeStorefrontUrl(banner.image, 500)) {
+    throw new Error('Image URL must start with /, https://, or http://.');
+  }
+  const allowedPlacements: Banner['placement'][] = [
+    'hero_slide',
+    'announcement',
+    'weekly_deals',
+    'subscribe_save',
+    'homepage_promo',
+    'pet_care_tip',
+  ];
+  const safePlacement = allowedPlacements.includes(banner.placement)
+    ? banner.placement
+    : 'homepage_promo';
+
+  const sanitized = {
+    placement: safePlacement,
+    headline: trimmedHeadline,
+    description: banner.description?.trim() ? banner.description.trim().slice(0, 400) : undefined,
+    cta_label: banner.cta_label?.trim() ? banner.cta_label.trim().slice(0, 60) : undefined,
+    destination_url: banner.destination_url?.trim()
+      ? banner.destination_url.trim().slice(0, 300)
+      : undefined,
+    image: banner.image?.trim() ? banner.image.trim().slice(0, 500) : undefined,
+    display_order: Number.isFinite(Number(banner.display_order))
+      ? Math.max(0, Math.min(999, Math.floor(Number(banner.display_order))))
+      : 1,
+    secondary_cta_enabled:
+      typeof banner.secondary_cta_enabled === 'boolean' ? banner.secondary_cta_enabled : undefined,
+    active: Boolean(banner.active),
+  };
+  const cleanRest = stripUndefined(sanitized);
+  const ref = doc(db, 'banners', banner.id);
+  try {
+    await ensureHomeSectionsMarkerAndDefaults(banner.id);
+    if (isNew) {
+      await setDoc(ref, {
+        ...cleanRest,
+        updated_at: serverTimestamp(),
+      });
+    } else {
+      const snap = await getDoc(ref);
+      if (!snap.exists()) {
+        await setDoc(ref, {
+          ...cleanRest,
+          updated_at: serverTimestamp(),
+        });
+      } else {
+        await updateDoc(ref, {
+          ...cleanRest,
+          ...(sanitized.description === undefined ? { description: deleteField() } : {}),
+          ...(sanitized.cta_label === undefined ? { cta_label: deleteField() } : {}),
+          ...(sanitized.destination_url === undefined ? { destination_url: deleteField() } : {}),
+          ...(sanitized.image === undefined ? { image: deleteField() } : {}),
+          ...(sanitized.secondary_cta_enabled === undefined
+            ? { secondary_cta_enabled: deleteField() }
+            : {}),
+          updated_at: serverTimestamp(),
+        });
+      }
+    }
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, `banners/${banner.id}`);
+  }
+}
+
+export async function adminDeleteBanner(bannerId: string) {
+  try {
+    await ensureHomeSectionsMarkerAndDefaults(bannerId);
+    await deleteDoc(doc(db, 'banners', bannerId));
+    markBannerIdDeleted(bannerId);
+  } catch (err) {
+    handleFirestoreError(err, OperationType.DELETE, `banners/${bannerId}`);
   }
 }
 

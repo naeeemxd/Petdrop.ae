@@ -17,6 +17,7 @@ import {
 import { AnimatePresence, motion } from 'motion/react';
 import { useStore } from '../../context/StoreContext';
 import { subscribeNewsletter } from '../../services/firestoreService';
+import { getProductCategoryIds } from '../../utils/catalogHelpers';
 import { PetDropLogo } from '../common/PetDropLogo';
 import { SafeImage } from '../common/SafeImage';
 
@@ -70,11 +71,12 @@ export function StoreLayout() {
     pushToast,
   } = useStore();
 
-  const [announcementDismissed, setAnnouncementDismissed] = useState(false);
   const [megaMenuOpen, setMegaMenuOpen] = useState(false);
   const [mobileMenuOpen, setMobileMenuOpen] = useState(false);
   const [accountMenuOpen, setAccountMenuOpen] = useState(false);
   const [searchTerm, setSearchTerm] = useState('');
+  const [inlineSearchFocused, setInlineSearchFocused] = useState(false);
+  const [deliveryBarDismissed, setDeliveryBarDismissed] = useState(false);
   const [newsletterEmail, setNewsletterEmail] = useState('');
   const [newsletterBusy, setNewsletterBusy] = useState(false);
 
@@ -86,22 +88,33 @@ export function StoreLayout() {
     return products
       .filter((p) => {
         const brandName = brands.find((b) => b.id === p.brand_id)?.name.toLowerCase() || '';
-        const catName = categories.find((c) => c.id === p.category_id)?.name.toLowerCase() || '';
+        const catNames = getProductCategoryIds(p)
+          .map((cid) => categories.find((c) => c.id === cid)?.name.toLowerCase() || '')
+          .filter(Boolean);
         return (
           p.name.toLowerCase().includes(q) ||
           p.sku.toLowerCase().includes(q) ||
           brandName.includes(q) ||
-          catName.includes(q)
+          catNames.some((name) => name.includes(q))
         );
       })
       .slice(0, 6);
   }, [searchTerm, products, brands, categories]);
+
+  const matchingCategories = useMemo(() => {
+    const q = searchTerm.trim().toLowerCase();
+    if (!q) return [];
+    return categories
+      .filter((c) => c.active !== false && c.name.toLowerCase().includes(q))
+      .slice(0, 3);
+  }, [searchTerm, categories]);
 
   const handleSearchSubmit = (e: React.FormEvent) => {
     e.preventDefault();
     if (!searchTerm.trim()) return;
     recordSearch(searchTerm);
     setSearchOpen(false);
+    setInlineSearchFocused(false);
     navigate(`/shop?q=${encodeURIComponent(searchTerm.trim())}`);
   };
 
@@ -133,50 +146,43 @@ export function StoreLayout() {
 
   return (
     <div className="min-h-screen flex flex-col bg-[#F6F3E9] text-[#303A34]">
-      {/* Slim Dismissible Announcement Bar */}
-      <AnimatePresence initial={false}>
-        {announcement && !announcementDismissed && (
-          <motion.div
-            initial={{ opacity: 0, y: -8 }}
-            animate={{ opacity: 1, y: 0 }}
-            exit={{ opacity: 0, y: -8 }}
-            transition={{ duration: 0.18, ease: [0.16, 1, 0.3, 1] }}
-            className="bg-[#285943] text-[#F6F3E9] text-xs px-4 py-2"
-          >
-            <div className="max-w-7xl mx-auto flex items-center justify-between gap-4">
-              <div className="w-4 hidden sm:block" />
-              <p className="text-center truncate font-medium">
-                {announcement.headline}{' '}
-                {announcement.destination_url && (
-                  <Link
-                    to={announcement.destination_url}
-                    className="underline underline-offset-4 text-[#F2B96F] hover:text-white ml-1.5 whitespace-nowrap"
-                  >
-                    {announcement.cta_label || 'Shop Now'}
-                  </Link>
-                )}
-              </p>
-              <button
-                type="button"
-                onClick={() => setAnnouncementDismissed(true)}
-                aria-label="Dismiss announcement"
-                className="p-0.5 text-[#F6F3E9]/80 hover:text-white shrink-0 transition-colors"
-              >
-                <X className="w-3.5 h-3.5" />
-              </button>
-            </div>
-          </motion.div>
-        )}
-      </AnimatePresence>
+      {/* Slim Top Utility & Delivery Strip */}
+      <div className="bg-[#1B4332] text-[#F6F3E9] text-xs px-4 py-2">
+        <div className="max-w-7xl mx-auto flex items-center justify-between gap-4">
+          <p className="flex items-center gap-2 truncate font-medium">
+            <span className="inline-block w-2 h-2 rounded-full bg-[#E87A24] shrink-0" aria-hidden="true" />
+            <span className="truncate">
+              {announcement?.headline ||
+                `Free UAE delivery above AED ${settings.free_shipping_threshold} · Same-day dispatch`}
+            </span>
+          </p>
+          <div className="flex items-center gap-3 shrink-0">
+            <button
+              type="button"
+              onClick={() => setRtlMode(!rtlMode)}
+              className="text-[11px] font-semibold text-[#F6F3E9]/90 hover:text-white transition-colors whitespace-nowrap"
+              aria-label={rtlMode ? 'Switch language direction to English LTR' : 'Switch language direction to Arabic RTL'}
+            >
+              <span className={!rtlMode ? 'underline underline-offset-4 text-white' : 'opacity-70'}>
+                EN
+              </span>
+              <span className="mx-1.5 opacity-45">|</span>
+              <span className={rtlMode ? 'underline underline-offset-4 text-white' : 'opacity-70'}>
+                العربية
+              </span>
+            </button>
+          </div>
+        </div>
+      </div>
 
       {/* Sticky 3-Zone Header */}
       <header
-        className="sticky top-0 z-40 bg-[#F6F3E9]/95 backdrop-blur-md border-b border-[#E5E9E3]"
+        className="sticky top-0 z-40 bg-[#F8F5EC]/95 backdrop-blur-md border-b border-[#E5E9E3]"
         onMouseLeave={() => setMegaMenuOpen(false)}
       >
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-8">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 h-16 flex items-center justify-between gap-4">
           {/* Zone 1: Brand Wordmark */}
-          <div className="flex items-center gap-3 shrink-0">
+          <div className="flex items-center gap-2.5 shrink-0">
             <button
               type="button"
               onClick={() => setMobileMenuOpen((v) => !v)}
@@ -193,17 +199,14 @@ export function StoreLayout() {
           {/* Zone 2: Concise Single-Line Nav Links */}
           <nav
             aria-label="Main navigation"
-            className="hidden lg:flex items-center gap-7 text-sm font-medium text-[#303A34]"
+            className="hidden lg:flex items-center gap-5 text-[13px] font-semibold text-[#303A34]"
           >
-            <div
-              className="relative"
-              onMouseEnter={() => setMegaMenuOpen(true)}
-            >
+            <div className="relative" onMouseEnter={() => setMegaMenuOpen(true)}>
               <Link
-                to="/shop"
+                to="/shop?pet=dog"
                 className="pd-nav-link inline-flex items-center gap-1 py-2 hover:text-[#285943] transition-colors whitespace-nowrap shrink-0"
               >
-                Shop
+                Dogs
                 <ChevronDown
                   className={`w-3.5 h-3.5 opacity-70 transition-transform duration-200 ${
                     megaMenuOpen ? 'rotate-180 text-[#285943]' : ''
@@ -212,38 +215,141 @@ export function StoreLayout() {
               </Link>
             </div>
             <Link
-              to="/shop?pet=dog"
-              className="pd-nav-link py-2 hover:text-[#285943] transition-colors whitespace-nowrap shrink-0"
-            >
-              Dogs
-            </Link>
-            <Link
               to="/shop?pet=cat"
               className="pd-nav-link py-2 hover:text-[#285943] transition-colors whitespace-nowrap shrink-0"
             >
               Cats
             </Link>
             <Link
-              to="/shop?type=supplement"
+              to="/shop?q=bird"
               className="pd-nav-link py-2 hover:text-[#285943] transition-colors whitespace-nowrap shrink-0"
             >
-              Healthcare
+              Birds
+            </Link>
+            <Link
+              to="/shop?q=fish"
+              className="pd-nav-link py-2 hover:text-[#285943] transition-colors whitespace-nowrap shrink-0"
+            >
+              Fish
+            </Link>
+            <Link
+              to="/shop?pet=small_pet"
+              className="pd-nav-link py-2 hover:text-[#285943] transition-colors whitespace-nowrap shrink-0"
+            >
+              Small Pets
+            </Link>
+            <Link
+              to="/care"
+              className="pd-nav-link py-2 hover:text-[#285943] transition-colors whitespace-nowrap shrink-0"
+            >
+              Pet Care
             </Link>
             <Link
               to="/shop?offers=true"
-              className="pd-nav-link py-2 hover:text-[#285943] transition-colors whitespace-nowrap shrink-0"
+              className="pd-nav-link py-2 text-[#E87A24] hover:text-[#285943] transition-colors whitespace-nowrap shrink-0"
             >
-              Offers
+              Deals
             </Link>
           </nav>
 
-          {/* Zone 3: Search, Account/Wishlist & Primary Cart Action */}
-          <div className="flex items-center gap-2 sm:gap-3 shrink-0">
+          {/* Zone 3: Live Inline Search, Account/Wishlist & Cart Button */}
+          <div className="flex items-center gap-2 shrink-0">
+            {/* Desktop Inline Live Search */}
+            <div className="hidden md:block relative">
+              <form
+                onSubmit={handleSearchSubmit}
+                className="flex items-center gap-2 px-3 py-1.5 w-52 xl:w-64 rounded-lg bg-white border border-[#DCE3DA] focus-within:border-[#285943] transition-colors"
+              >
+                <Search className="w-4 h-4 text-[#8A928C] shrink-0" />
+                <input
+                  type="text"
+                  value={searchTerm}
+                  onFocus={() => setInlineSearchFocused(true)}
+                  onBlur={() => {
+                    window.setTimeout(() => setInlineSearchFocused(false), 180);
+                  }}
+                  onChange={(e) => {
+                    setSearchTerm(e.target.value);
+                    setInlineSearchFocused(true);
+                  }}
+                  placeholder="Search food, treats..."
+                  aria-label="Search PetDrop catalog"
+                  className="w-full text-xs bg-transparent text-[#303A34] placeholder:text-[#8A928C] focus:outline-none"
+                />
+                {searchTerm && (
+                  <button
+                    type="button"
+                    onClick={() => setSearchTerm('')}
+                    aria-label="Clear search query"
+                    className="text-[#8A928C] hover:text-[#303A34]"
+                  >
+                    <X className="w-3.5 h-3.5" />
+                  </button>
+                )}
+              </form>
+
+              {inlineSearchFocused && searchTerm.trim().length > 0 && (
+                <div className="absolute right-0 mt-2 w-80 bg-white border border-[#E5E9E3] rounded-xl shadow-xl p-3 z-50 space-y-3">
+                  {searchResults.length > 0 ? (
+                    <div className="space-y-1.5">
+                      {searchResults.slice(0, 4).map((item) => (
+                        <Link
+                          key={item.id}
+                          to={`/product/${item.slug}`}
+                          onClick={() => {
+                            recordSearch(searchTerm);
+                            setInlineSearchFocused(false);
+                          }}
+                          className="flex items-center gap-2.5 p-1.5 rounded-lg hover:bg-[#EEF4ED] transition-colors"
+                        >
+                          <div className="w-10 h-10 rounded-md overflow-hidden bg-[#EEF4ED] shrink-0">
+                            <SafeImage src={item.images[0]} alt={item.name} />
+                          </div>
+                          <div className="flex-1 min-w-0">
+                            <p className="text-xs font-semibold text-[#303A34] truncate">
+                              {item.name}
+                            </p>
+                            <p className="text-[11px] font-bold text-[#285943] tabular-nums">
+                              {formatPrice(item.price)}
+                            </p>
+                          </div>
+                        </Link>
+                      ))}
+                    </div>
+                  ) : (
+                    <p className="text-xs text-[#8A928C] py-2 text-center">
+                      No matching products found.
+                    </p>
+                  )}
+
+                  {matchingCategories.length > 0 && (
+                    <div className="pt-2 border-t border-[#E5E9E3]">
+                      <p className="text-[11px] font-bold text-[#303A34] mb-1">Categories</p>
+                      <div className="space-y-1">
+                        {matchingCategories.map((cat) => (
+                          <Link
+                            key={cat.id}
+                            to={`/shop?category=${cat.id}`}
+                            onClick={() => setInlineSearchFocused(false)}
+                            className="flex items-center justify-between text-xs text-[#285943] hover:underline py-0.5"
+                          >
+                            <span>{cat.name}</span>
+                            <ArrowRight className="w-3 h-3" />
+                          </Link>
+                        ))}
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+            </div>
+
+            {/* Mobile Search Modal Trigger */}
             <button
               type="button"
               onClick={() => setSearchOpen(true)}
               aria-label="Search catalog"
-              className="p-2.5 rounded-lg text-[#303A34] hover:bg-[#EEF4ED] hover:text-[#285943] transition-colors"
+              className="md:hidden p-2 rounded-lg text-[#303A34] hover:bg-[#EEF4ED] hover:text-[#285943] transition-colors"
             >
               <Search className="w-4 h-4" />
             </button>
@@ -251,11 +357,11 @@ export function StoreLayout() {
             <Link
               to="/account/wishlist"
               aria-label={`Wishlist (${wishlist.length})`}
-              className="hidden sm:inline-flex relative p-2.5 rounded-lg text-[#303A34] hover:bg-[#EEF4ED] hover:text-[#285943] transition-colors"
+              className="hidden sm:inline-flex relative p-2 rounded-lg text-[#303A34] hover:bg-[#EEF4ED] hover:text-[#285943] transition-colors"
             >
               <Heart className="w-4 h-4" />
               {wishlist.length > 0 && (
-                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#F2B96F]" />
+                <span className="absolute top-1.5 right-1.5 w-2 h-2 rounded-full bg-[#E87A24]" />
               )}
             </Link>
 
@@ -264,11 +370,11 @@ export function StoreLayout() {
                 type="button"
                 onClick={() => setAccountMenuOpen((v) => !v)}
                 aria-label="Account menu"
-                className="inline-flex items-center gap-1.5 px-2.5 py-2 rounded-lg text-sm font-medium text-[#303A34] hover:bg-[#EEF4ED] transition-colors whitespace-nowrap shrink-0"
+                className="inline-flex items-center gap-1.5 px-2 py-2 rounded-lg text-sm font-medium text-[#303A34] hover:bg-[#EEF4ED] transition-colors whitespace-nowrap shrink-0"
               >
                 <User className="w-4 h-4" />
-                <span className="hidden md:inline max-w-[110px] truncate">
-                  {user ? user.displayName?.split(' ')[0] || 'Account' : 'Sign In'}
+                <span className="hidden xl:inline max-w-[90px] truncate text-xs font-semibold">
+                  {user ? user.displayName?.split(' ')[0] || 'Account' : 'Account'}
                 </span>
               </button>
 
@@ -282,77 +388,77 @@ export function StoreLayout() {
                     onMouseLeave={() => setAccountMenuOpen(false)}
                     className="absolute right-0 mt-2 w-56 bg-white border border-[#E5E9E3] rounded-xl shadow-lg py-2 z-50 origin-top-right"
                   >
-                  {user ? (
-                    <>
-                      <div className="px-4 py-2 border-b border-[#E5E9E3]">
-                        <p className="text-xs font-semibold text-[#303A34] truncate">
-                          {user.displayName || 'PetDrop Member'}
-                        </p>
-                        <p className="text-[11px] text-[#8A928C] truncate">{user.email}</p>
-                      </div>
-                      <Link
-                        to="/account"
-                        onClick={() => setAccountMenuOpen(false)}
-                        className="block px-4 py-2 text-sm hover:bg-[#EEF4ED] text-[#303A34]"
-                      >
-                        Customer Dashboard
-                      </Link>
-                      <Link
-                        to="/account/orders"
-                        onClick={() => setAccountMenuOpen(false)}
-                        className="block px-4 py-2 text-sm hover:bg-[#EEF4ED] text-[#303A34]"
-                      >
-                        My Orders
-                      </Link>
-                      <Link
-                        to="/account/prescriptions"
-                        onClick={() => setAccountMenuOpen(false)}
-                        className="block px-4 py-2 text-sm hover:bg-[#EEF4ED] text-[#303A34]"
-                      >
-                        Prescriptions
-                      </Link>
-                      {staffRole && (
+                    {user ? (
+                      <>
+                        <div className="px-4 py-2 border-b border-[#E5E9E3]">
+                          <p className="text-xs font-semibold text-[#303A34] truncate">
+                            {user.displayName || 'PetDrop Member'}
+                          </p>
+                          <p className="text-[11px] text-[#8A928C] truncate">{user.email}</p>
+                        </div>
                         <Link
-                          to="/admin"
+                          to="/account"
                           onClick={() => setAccountMenuOpen(false)}
-                          className="flex items-center gap-2 px-4 py-2 text-sm font-semibold text-[#285943] hover:bg-[#EEF4ED] border-t border-[#E5E9E3]"
+                          className="block px-4 py-2 text-sm hover:bg-[#EEF4ED] text-[#303A34]"
                         >
-                          <ShieldCheck className="w-4 h-4" />
-                          Admin Console
+                          Customer Dashboard
                         </Link>
-                      )}
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAccountMenuOpen(false);
-                          void logout();
-                        }}
-                        className="w-full text-left px-4 py-2 text-sm text-[#303A34]/80 hover:bg-[#EEF4ED] border-t border-[#E5E9E3]"
-                      >
-                        Sign Out
-                      </button>
-                    </>
-                  ) : (
-                    <div className="p-3 space-y-2">
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setAccountMenuOpen(false);
-                          void signInWithGoogle();
-                        }}
-                        className="w-full px-3 py-2 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433] transition-colors"
-                      >
-                        Sign in with Google
-                      </button>
-                      <Link
-                        to="/account"
-                        onClick={() => setAccountMenuOpen(false)}
-                        className="block text-center text-xs text-[#285943] hover:underline py-1"
-                      >
-                        Account & Order Tracking
-                      </Link>
-                    </div>
-                  )}
+                        <Link
+                          to="/account/orders"
+                          onClick={() => setAccountMenuOpen(false)}
+                          className="block px-4 py-2 text-sm hover:bg-[#EEF4ED] text-[#303A34]"
+                        >
+                          My Orders
+                        </Link>
+                        <Link
+                          to="/account/prescriptions"
+                          onClick={() => setAccountMenuOpen(false)}
+                          className="block px-4 py-2 text-sm hover:bg-[#EEF4ED] text-[#303A34]"
+                        >
+                          Prescriptions
+                        </Link>
+                        {staffRole && (
+                          <Link
+                            to="/admin"
+                            onClick={() => setAccountMenuOpen(false)}
+                            className="flex items-center gap-2 px-4 py-2 text-sm font-semibold text-[#285943] hover:bg-[#EEF4ED] border-t border-[#E5E9E3]"
+                          >
+                            <ShieldCheck className="w-4 h-4" />
+                            Admin Console
+                          </Link>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAccountMenuOpen(false);
+                            void logout();
+                          }}
+                          className="w-full text-left px-4 py-2 text-sm text-[#303A34]/80 hover:bg-[#EEF4ED] border-t border-[#E5E9E3]"
+                        >
+                          Sign Out
+                        </button>
+                      </>
+                    ) : (
+                      <div className="p-3 space-y-2">
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setAccountMenuOpen(false);
+                            void signInWithGoogle();
+                          }}
+                          className="w-full px-3 py-2 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433] transition-colors"
+                        >
+                          Sign in with Google
+                        </button>
+                        <Link
+                          to="/account"
+                          onClick={() => setAccountMenuOpen(false)}
+                          className="block text-center text-xs text-[#285943] hover:underline py-1"
+                        >
+                          Account & Order Tracking
+                        </Link>
+                      </div>
+                    )}
                   </motion.div>
                 )}
               </AnimatePresence>
@@ -362,7 +468,7 @@ export function StoreLayout() {
               type="button"
               whileTap={{ scale: 0.96 }}
               onClick={() => setCartDrawerOpen(true)}
-              className="inline-flex items-center gap-2 px-3.5 py-2 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433] transition-colors whitespace-nowrap shrink-0"
+              className="inline-flex items-center gap-1.5 px-3 py-2 rounded-lg bg-[#1F4A38] text-white text-xs sm:text-sm font-semibold hover:bg-[#163628] transition-colors whitespace-nowrap shrink-0"
             >
               <ShoppingBag className="w-4 h-4" />
               <motion.span
@@ -446,9 +552,11 @@ export function StoreLayout() {
               <Link to="/shop" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-medium hover:text-[#285943]">Shop All</Link>
               <Link to="/shop?pet=dog" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-medium hover:text-[#285943]">Dogs</Link>
               <Link to="/shop?pet=cat" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-medium hover:text-[#285943]">Cats</Link>
-              <Link to="/shop?type=supplement" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-medium hover:text-[#285943]">Healthcare & Supplements</Link>
-              <Link to="/shop?category=cat-medicines" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-medium hover:text-[#285943]">Veterinary Medicines</Link>
-              <Link to="/shop?offers=true" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-medium hover:text-[#285943]">Offers</Link>
+              <Link to="/shop?q=bird" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-medium hover:text-[#285943]">Birds</Link>
+              <Link to="/shop?q=fish" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-medium hover:text-[#285943]">Fish</Link>
+              <Link to="/shop?pet=small_pet" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-medium hover:text-[#285943]">Small Pets</Link>
+              <Link to="/care" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-medium hover:text-[#285943]">Pet Care</Link>
+              <Link to="/shop?offers=true" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-semibold text-[#E87A24]">Deals</Link>
               <Link to="/account" onClick={() => setMobileMenuOpen(false)} className="block py-2 text-sm font-medium hover:text-[#285943]">Customer Account</Link>
             </motion.div>
           )}
@@ -468,111 +576,138 @@ export function StoreLayout() {
       </main>
 
       {/* Footer */}
-      <footer className="bg-[#303A34] text-[#F6F3E9] mt-20">
-        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-14 grid grid-cols-1 md:grid-cols-2 lg:grid-cols-12 gap-10">
-          <div className="lg:col-span-4 space-y-4">
+      <footer className="bg-[#1B4332] text-[#F6F3E9] mt-16">
+        <div className="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-12 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-8">
+          <div className="lg:col-span-3 space-y-3">
             <PetDropLogo inverted />
-            <p className="text-sm text-[#F6F3E9]/80 leading-relaxed max-w-sm">
-              {settings.tagline} Authentic pet nutrition, clinical wellness, and everyday care delivered across the UAE.
+            <p className="text-sm font-medium text-[#A8C99A]">Healthy Pets. Happy Lives.</p>
+            <p className="text-xs text-[#F6F3E9]/75 leading-relaxed">
+              Authentic UAE pet nutrition, clinical wellness, and everyday essentials across all seven Emirates.
             </p>
-            <div className="space-y-3 pt-1">
+            <div className="pt-1 flex items-center gap-2 text-xs text-[#F6F3E9]/80">
               <a
-                href={whatsappHref}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="group inline-flex items-center gap-3 px-4 py-2.5 rounded-xl bg-[#25D366]/15 border border-[#25D366]/35 hover:bg-[#25D366]/25 hover:border-[#25D366]/60 transition-all duration-200"
+                href={`mailto:${settings.support_email}`}
+                className="hover:text-white underline underline-offset-2"
               >
-                <span className="w-8 h-8 rounded-lg bg-[#25D366] text-white flex items-center justify-center shrink-0 transition-transform duration-200 group-hover:scale-105">
-                  <WhatsAppIcon className="w-4 h-4" />
-                </span>
-                <span className="min-w-0">
-                  <span className="block text-[11px] font-semibold text-[#A8C99A]">
-                    Chat on WhatsApp
-                  </span>
-                  <span className="block text-sm font-bold text-white tabular-nums">
-                    {whatsappNumber}
-                  </span>
-                </span>
+                {settings.support_email}
               </a>
-              <div className="text-xs text-[#F6F3E9]/70 space-y-1">
-                <p>
-                  Email:{' '}
-                  <a
-                    href={`mailto:${settings.support_email}`}
-                    className="hover:text-white underline underline-offset-2"
-                  >
-                    {settings.support_email}
-                  </a>
-                </p>
-                <p>Domain: https://{settings.domain}</p>
-              </div>
             </div>
           </div>
 
-          <div className="lg:col-span-2 space-y-3">
-            <h3 className="text-sm font-bold text-white">Shop</h3>
-            <ul className="space-y-2 text-sm text-[#F6F3E9]/75">
-              <li><Link to="/shop?pet=dog" className="hover:text-white">Dogs</Link></li>
-              <li><Link to="/shop?pet=cat" className="hover:text-white">Cats</Link></li>
-              <li><Link to="/shop?type=supplement" className="hover:text-white">Vitamins & Supplements</Link></li>
+          <div className="lg:col-span-2 space-y-2.5">
+            <h3 className="text-sm font-bold text-white">Quick Links</h3>
+            <ul className="space-y-2 text-xs text-[#F6F3E9]/80">
+              <li><Link to="/" className="hover:text-white">Home</Link></li>
+              <li><Link to="/shop" className="hover:text-white">Shop</Link></li>
+              <li><Link to="/shop?offers=true" className="hover:text-white">Deals</Link></li>
+              <li><Link to="/care" className="hover:text-white">Pet Care</Link></li>
               <li><Link to="/shop?category=cat-medicines" className="hover:text-white">Pet Medicines (Rx)</Link></li>
-              <li><Link to="/shop?category=cat-accessories" className="hover:text-white">Accessories</Link></li>
             </ul>
           </div>
 
-          <div className="lg:col-span-2 space-y-3">
+          <div className="lg:col-span-2 space-y-2.5">
             <h3 className="text-sm font-bold text-white">Customer Care</h3>
-            <ul className="space-y-2 text-sm text-[#F6F3E9]/75">
-              <li><Link to="/account" className="hover:text-white">My Account</Link></li>
+            <ul className="space-y-2 text-xs text-[#F6F3E9]/80">
+              <li><Link to="/account" className="hover:text-white">Contact Us</Link></li>
               <li><Link to="/account/orders" className="hover:text-white">Track Order</Link></li>
               <li><Link to="/account/prescriptions" className="hover:text-white">Prescription Upload</Link></li>
-              <li><Link to="/care" className="hover:text-white">Wellness Standards</Link></li>
-              <li><Link to="/privacy" className="hover:text-white">Privacy & Terms</Link></li>
+              <li><Link to="/care" className="hover:text-white">Shipping Policy</Link></li>
+              <li><Link to="/privacy" className="hover:text-white">Privacy &amp; Returns</Link></li>
             </ul>
           </div>
 
-          <div className="lg:col-span-4 space-y-3">
-            <h3 className="text-sm font-bold text-white">Weekly Pet Care Dispatch</h3>
-            <p className="text-sm text-[#F6F3E9]/75">
-              Nutrition tips, seasonal UAE heat care guides, and subscriber offers.
-            </p>
+          <div className="lg:col-span-2 space-y-2.5">
+            <h3 className="text-sm font-bold text-white">Follow Us</h3>
+            <div className="flex items-center gap-2.5 pt-1">
+              {[
+                { label: 'WhatsApp', href: whatsappHref, short: 'WA' },
+                { label: 'Instagram', href: `https://${settings.domain}`, short: 'IG' },
+                { label: 'Facebook', href: `https://${settings.domain}`, short: 'FB' },
+                { label: 'YouTube', href: `https://${settings.domain}`, short: 'YT' },
+              ].map((social) => (
+                <a
+                  key={social.label}
+                  href={social.href}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  aria-label={social.label}
+                  className="w-8 h-8 rounded-full bg-white/15 hover:bg-[#E87A24] text-white text-[11px] font-bold flex items-center justify-center transition-colors"
+                >
+                  {social.short}
+                </a>
+              ))}
+            </div>
+            <p className="text-xs text-[#F6F3E9]/70 pt-1 tabular-nums">{whatsappNumber}</p>
+          </div>
+
+          <div className="lg:col-span-3 space-y-3">
+            <h3 className="text-sm font-bold text-white">Join Our Newsletter</h3>
             <form onSubmit={handleNewsletter} className="flex gap-2">
               <input
                 type="email"
                 value={newsletterEmail}
                 onChange={(e) => setNewsletterEmail(e.target.value)}
-                placeholder="you@example.com"
+                placeholder="Your email address"
                 aria-label="Email address for newsletter"
-                className="flex-1 min-w-0 px-3.5 py-2.5 rounded-lg bg-[#3D4942] border border-[#4E5C54] text-sm text-white placeholder:text-[#F6F3E9]/50 focus:outline-none focus:border-[#A8C99A]"
+                className="flex-1 min-w-0 px-3 py-2 rounded-lg bg-white text-xs text-[#303A34] placeholder:text-[#8A928C] focus:outline-none"
               />
               <button
                 type="submit"
                 disabled={newsletterBusy}
-                className="px-4 py-2.5 rounded-lg bg-[#F2B96F] text-[#303A34] text-sm font-bold hover:bg-[#ebb060] transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
+                className="px-4 py-2 rounded-lg bg-[#E87A24] text-white text-xs font-bold hover:bg-[#d56c1b] transition-colors whitespace-nowrap shrink-0 disabled:opacity-60"
               >
                 {newsletterBusy ? 'Joining...' : 'Subscribe'}
               </button>
             </form>
-            <div className="pt-2 flex flex-wrap items-center justify-between gap-3 text-xs text-[#F6F3E9]/65">
-              <span>UAE Cash on Delivery · Visa · Mastercard · Apple Pay Ready</span>
-              <button
-                type="button"
-                onClick={() => setRtlMode(!rtlMode)}
-                className="underline hover:text-white"
+            <div className="flex items-center gap-2 text-xs text-[#F6F3E9]/85 pt-1">
+              <span
+                className="inline-flex items-center px-1.5 py-0.5 rounded bg-white/15 text-[10px] font-bold tracking-wider"
+                aria-hidden="true"
               >
-                {rtlMode ? 'Switch to LTR (EN)' : 'Preview RTL Layout'}
-              </button>
+                UAE
+              </span>
+              <span>Delivering across the UAE</span>
             </div>
           </div>
         </div>
 
-        <div className="border-t border-white/10 py-4 px-4 sm:px-6 lg:px-8">
-          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-xs text-[#F6F3E9]/65">
+        <div className="border-t border-white/10 py-3.5 px-4 sm:px-6 lg:px-8">
+          <div className="max-w-7xl mx-auto flex flex-col sm:flex-row items-center justify-between gap-2 text-[11px] text-[#F6F3E9]/65">
             <p>© {new Date().getFullYear()} {settings.brand_name} ({settings.domain}). All rights reserved.</p>
             <p>PetDrop supplies retail pet essentials and does not replace licensed veterinary advice.</p>
           </div>
         </div>
       </footer>
+
+      {/* Compact Floating Free-Delivery & WhatsApp Helper */}
+      {!deliveryBarDismissed && (
+        <div className="fixed bottom-4 left-4 z-40 hidden sm:flex items-center gap-2.5 bg-white border border-[#E5E9E3] rounded-xl px-3 py-2 shadow-lg max-w-xs">
+          <a
+            href={whatsappHref}
+            target="_blank"
+            rel="noopener noreferrer"
+            aria-label={`Chat with PetDrop on WhatsApp (${whatsappNumber})`}
+            className="w-8 h-8 rounded-full bg-[#25D366] text-white flex items-center justify-center shrink-0 hover:scale-105 transition-transform"
+          >
+            <WhatsAppIcon className="w-4 h-4" />
+          </a>
+          <div className="min-w-0 text-[11px] leading-snug text-[#303A34]">
+            <p className="font-semibold">
+              {remainingForFreeShipping === 0
+                ? 'Unlocked free UAE delivery!'
+                : `You're ${formatPrice(remainingForFreeShipping)} away from free delivery`}
+            </p>
+          </div>
+          <button
+            type="button"
+            onClick={() => setDeliveryBarDismissed(true)}
+            aria-label="Dismiss delivery helper"
+            className="p-0.5 text-[#8A928C] hover:text-[#303A34]"
+          >
+            <X className="w-3.5 h-3.5" />
+          </button>
+        </div>
+      )}
 
       {/* Search Overlay */}
       <AnimatePresence>
@@ -852,7 +987,7 @@ export function StoreLayout() {
         )}
       </AnimatePresence>
 
-      {/* Floating WhatsApp Chat Action */}
+      {/* Compact Floating WhatsApp fallback on mobile or when delivery helper is dismissed */}
       <motion.a
         href={whatsappHref}
         target="_blank"
@@ -860,15 +995,11 @@ export function StoreLayout() {
         aria-label={`Chat with PetDrop on WhatsApp (${whatsappNumber})`}
         whileHover={{ y: -2 }}
         whileTap={{ scale: 0.96 }}
-        className="fixed bottom-4 left-4 z-40 inline-flex items-center gap-2.5 pl-2.5 pr-3.5 py-2 rounded-full bg-[#285943] text-white border border-[#A8C99A]/40 shadow-[0_12px_28px_-10px_rgba(30,68,51,0.55)] hover:bg-[#1E4433] transition-colors"
+        className={`fixed bottom-4 left-4 z-40 inline-flex items-center justify-center w-11 h-11 rounded-full bg-[#25D366] text-white shadow-[0_12px_28px_-10px_rgba(30,68,51,0.55)] hover:bg-[#1fb857] transition-colors ${
+          deliveryBarDismissed ? 'flex' : 'sm:hidden'
+        }`}
       >
-        <span className="w-8 h-8 rounded-full bg-[#25D366] text-white flex items-center justify-center shrink-0">
-          <WhatsAppIcon className="w-4 h-4" />
-        </span>
-        <span className="hidden sm:block text-left leading-tight">
-          <span className="block text-[11px] font-medium text-[#A8C99A]">WhatsApp Chat</span>
-          <span className="block text-xs font-bold tabular-nums">{whatsappNumber}</span>
-        </span>
+        <WhatsAppIcon className="w-5 h-5" />
       </motion.a>
     </div>
   );

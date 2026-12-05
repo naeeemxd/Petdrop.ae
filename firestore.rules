@@ -84,12 +84,13 @@ service cloud.firestore {
 
     function isValidProduct(data) {
       return data.keys().hasAll(['name', 'slug', 'sku', 'brand_id', 'category_id', 'pet_type', 'product_type', 'price', 'stock', 'prescription_required', 'published', 'created_at', 'updated_at']) &&
-        data.keys().hasOnly(['name', 'slug', 'sku', 'brand_id', 'category_id', 'pet_type', 'product_type', 'description', 'images', 'price', 'compare_at_price', 'variants', 'stock', 'specifications', 'ingredients', 'medicine_information', 'prescription_required', 'featured', 'best_seller', 'published', 'rating', 'review_count', 'seo_title', 'seo_description', 'created_at', 'updated_at']) &&
+        data.keys().hasOnly(['name', 'slug', 'sku', 'brand_id', 'category_id', 'category_ids', 'pet_type', 'product_type', 'description', 'images', 'price', 'compare_at_price', 'variants', 'stock', 'specifications', 'ingredients', 'medicine_information', 'prescription_required', 'featured', 'best_seller', 'published', 'rating', 'review_count', 'seo_title', 'seo_description', 'created_at', 'updated_at']) &&
         data.name is string && data.name.size() >= 2 && data.name.size() <= 180 &&
         data.slug is string && data.slug.size() >= 2 && data.slug.size() <= 180 &&
         data.sku is string && data.sku.size() >= 2 && data.sku.size() <= 64 &&
         data.brand_id is string && data.brand_id.size() >= 1 && data.brand_id.size() <= 128 &&
         data.category_id is string && data.category_id.size() >= 1 && data.category_id.size() <= 128 &&
+        (!('category_ids' in data) || (data.category_ids is list && data.category_ids.size() >= 1 && data.category_ids.size() <= 10 && data.category_ids[0] is string && data.category_ids[0].size() >= 1 && data.category_ids[0].size() <= 128)) &&
         data.pet_type in ['dog', 'cat', 'both', 'small_pet'] &&
         data.product_type in ['food', 'medicine', 'supplement', 'grooming', 'toy', 'accessory', 'hygiene'] &&
         data.price is number && data.price >= 0 &&
@@ -113,12 +114,15 @@ service cloud.firestore {
 
     function isValidCategory(data) {
       return data.keys().hasAll(['name', 'slug', 'display_order', 'active', 'created_at', 'updated_at']) &&
-        data.keys().hasOnly(['name', 'slug', 'description', 'image', 'parent_id', 'display_order', 'active', 'created_at', 'updated_at']) &&
+        data.keys().hasOnly(['name', 'slug', 'description', 'image', 'parent_id', 'display_order', 'active', 'card_subtitle', 'card_cta_label', 'card_theme', 'created_at', 'updated_at']) &&
         data.name is string && data.name.size() >= 2 && data.name.size() <= 100 &&
         data.slug is string && data.slug.size() >= 2 && data.slug.size() <= 100 &&
         (!('description' in data) || (data.description is string && data.description.size() <= 600)) &&
         (!('image' in data) || (data.image is string && data.image.size() <= 500)) &&
         (!('parent_id' in data) || (data.parent_id is string && data.parent_id.size() <= 128)) &&
+        (!('card_subtitle' in data) || (data.card_subtitle is string && data.card_subtitle.size() <= 80)) &&
+        (!('card_cta_label' in data) || (data.card_cta_label is string && data.card_cta_label.size() <= 32)) &&
+        (!('card_theme' in data) || data.card_theme in ['amber', 'forest', 'sage', 'sand']) &&
         data.display_order is number &&
         data.active is bool &&
         data.created_at is timestamp &&
@@ -133,6 +137,41 @@ service cloud.firestore {
         (!('logo' in data) || (data.logo is string && data.logo.size() <= 500)) &&
         (!('description' in data) || (data.description is string && data.description.size() <= 800)) &&
         (!('website' in data) || (data.website is string && data.website.size() <= 300)) &&
+        data.active is bool &&
+        data.created_at is timestamp &&
+        data.updated_at is timestamp;
+    }
+
+    function isValidStarterBundle(data) {
+      return data.keys().hasAll(['title', 'slug', 'pet_type', 'product_ids', 'bundle_price', 'compare_at_price', 'display_order', 'active', 'created_at', 'updated_at']) &&
+        data.keys().hasOnly(['title', 'slug', 'pet_type', 'product_ids', 'bundle_price', 'compare_at_price', 'description', 'image', 'display_order', 'active', 'created_at', 'updated_at']) &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 120 &&
+        data.slug is string && data.slug.size() >= 2 && data.slug.size() <= 140 &&
+        data.pet_type in ['dog', 'cat', 'both', 'small_pet'] &&
+        data.product_ids is list && data.product_ids.size() >= 1 && data.product_ids.size() <= 10 &&
+        data.product_ids[0] is string && data.product_ids[0].size() >= 1 && data.product_ids[0].size() <= 128 &&
+        data.bundle_price is number && data.bundle_price >= 0 &&
+        data.compare_at_price is number && data.compare_at_price >= 0 &&
+        (!('description' in data) || (data.description is string && data.description.size() <= 500)) &&
+        (!('image' in data) || (data.image is string && data.image.size() <= 500)) &&
+        data.display_order is number &&
+        data.active is bool &&
+        data.created_at is timestamp &&
+        data.updated_at is timestamp;
+    }
+
+    function isValidShowcaseCard(data) {
+      return data.keys().hasAll(['title', 'cta_label', 'destination_url', 'theme', 'dome_side', 'images', 'display_order', 'active', 'created_at', 'updated_at']) &&
+        data.keys().hasOnly(['title', 'subtitle', 'cta_label', 'destination_url', 'theme', 'dome_side', 'images', 'display_order', 'active', 'created_at', 'updated_at']) &&
+        data.title is string && data.title.size() >= 2 && data.title.size() <= 80 &&
+        (!('subtitle' in data) || (data.subtitle is string && data.subtitle.size() <= 100)) &&
+        data.cta_label is string && data.cta_label.size() >= 1 && data.cta_label.size() <= 40 &&
+        data.destination_url is string && data.destination_url.size() >= 1 && data.destination_url.size() <= 300 &&
+        data.theme in ['amber', 'forest'] &&
+        data.dome_side in ['left', 'right'] &&
+        data.images is list && data.images.size() >= 1 && data.images.size() <= 3 &&
+        data.images[0] is string && data.images[0].size() >= 1 && data.images[0].size() <= 500 &&
+        data.display_order is number &&
         data.active is bool &&
         data.created_at is timestamp &&
         data.updated_at is timestamp;
@@ -178,7 +217,7 @@ service cloud.firestore {
 
     function isValidOrder(data) {
       return data.keys().hasAll(['order_number', 'user_id', 'idempotency_key', 'items', 'customer_snapshot', 'shipping_address_snapshot', 'delivery_method', 'payment_method', 'subtotal', 'discount', 'shipping_fee', 'tax', 'total', 'currency', 'payment_status', 'order_status', 'prescription_status', 'server_signature', 'created_at', 'updated_at']) &&
-        data.keys().hasOnly(['order_number', 'user_id', 'idempotency_key', 'items', 'customer_snapshot', 'shipping_address_snapshot', 'delivery_method', 'payment_method', 'subtotal', 'discount', 'coupon_code', 'shipping_fee', 'tax', 'total', 'currency', 'payment_status', 'order_status', 'prescription_status', 'prescription_id', 'server_signature', 'timeline', 'created_at', 'updated_at']) &&
+        data.keys().hasOnly(['order_number', 'user_id', 'idempotency_key', 'items', 'customer_snapshot', 'shipping_address_snapshot', 'delivery_method', 'payment_method', 'subtotal', 'discount', 'coupon_code', 'shipping_fee', 'tax', 'total', 'currency', 'payment_status', 'order_status', 'prescription_status', 'prescription_id', 'tracking_number', 'courier_name', 'server_signature', 'timeline', 'created_at', 'updated_at']) &&
         data.order_number is string && data.order_number.size() >= 4 && data.order_number.size() <= 40 &&
         data.user_id is string && data.user_id.size() >= 1 && data.user_id.size() <= 128 &&
         data.idempotency_key is string && data.idempotency_key.size() >= 8 && data.idempotency_key.size() <= 128 &&
@@ -198,6 +237,8 @@ service cloud.firestore {
         data.order_status in ['Pending', 'Awaiting Payment', 'Confirmed', 'Processing', 'Packed', 'Shipped', 'Out for Delivery', 'Delivered', 'Cancelled', 'Refunded'] &&
         data.prescription_status in ['Not Required', 'Required', 'Uploaded', 'Under Review', 'Approved', 'Rejected', 'Expired'] &&
         (!('prescription_id' in data) || (data.prescription_id is string && data.prescription_id.size() <= 128)) &&
+        (!('tracking_number' in data) || (data.tracking_number is string && data.tracking_number.size() >= 3 && data.tracking_number.size() <= 64)) &&
+        (!('courier_name' in data) || (data.courier_name is string && data.courier_name.size() >= 2 && data.courier_name.size() <= 80)) &&
         data.server_signature is string && data.server_signature.size() >= 16 && data.server_signature.size() <= 256 &&
         (!('timeline' in data) || (data.timeline is list && data.timeline.size() <= 30)) &&
         data.created_at is timestamp &&
@@ -296,20 +337,22 @@ service cloud.firestore {
 
     function isValidBanner(data) {
       return data.keys().hasAll(['placement', 'headline', 'active', 'updated_at']) &&
-        data.keys().hasOnly(['placement', 'headline', 'description', 'cta_label', 'destination_url', 'image', 'active', 'starts_at', 'ends_at', 'updated_at']) &&
-        data.placement in ['announcement', 'homepage_promo'] &&
+        data.keys().hasOnly(['placement', 'headline', 'description', 'cta_label', 'destination_url', 'image', 'display_order', 'secondary_cta_enabled', 'active', 'starts_at', 'ends_at', 'updated_at']) &&
+        data.placement in ['hero_slide', 'announcement', 'weekly_deals', 'subscribe_save', 'homepage_promo', 'pet_care_tip', 'section_marker'] &&
         data.headline is string && data.headline.size() >= 2 && data.headline.size() <= 160 &&
         (!('description' in data) || (data.description is string && data.description.size() <= 400)) &&
         (!('cta_label' in data) || (data.cta_label is string && data.cta_label.size() <= 60)) &&
         (!('destination_url' in data) || (data.destination_url is string && data.destination_url.size() <= 300)) &&
         (!('image' in data) || (data.image is string && data.image.size() <= 500)) &&
+        (!('display_order' in data) || (data.display_order is number && data.display_order >= 0 && data.display_order <= 999)) &&
+        (!('secondary_cta_enabled' in data) || data.secondary_cta_enabled is bool) &&
         data.active is bool &&
         data.updated_at is timestamp;
     }
 
     function isValidStoreSettings(data) {
       return data.keys().hasAll(['brand_name', 'domain', 'currency_code', 'vat_rate_percent', 'cod_enabled', 'restricted_medicine_sales_enabled', 'updated_at']) &&
-        data.keys().hasOnly(['brand_name', 'domain', 'tagline', 'currency_code', 'vat_rate_percent', 'free_shipping_threshold', 'standard_shipping_fee', 'express_shipping_fee', 'cod_enabled', 'online_gateway_enabled', 'restricted_medicine_sales_enabled', 'support_email', 'support_phone', 'default_country', 'emirates', 'updated_at']) &&
+        data.keys().hasOnly(['brand_name', 'domain', 'tagline', 'currency_code', 'vat_rate_percent', 'free_shipping_threshold', 'standard_shipping_fee', 'express_shipping_fee', 'cod_enabled', 'online_gateway_enabled', 'restricted_medicine_sales_enabled', 'support_email', 'support_phone', 'default_country', 'emirates', 'hero_scroll_seconds', 'updated_at']) &&
         data.brand_name is string && data.brand_name.size() >= 1 && data.brand_name.size() <= 80 &&
         data.domain is string && data.domain.size() >= 3 && data.domain.size() <= 120 &&
         (!('tagline' in data) || (data.tagline is string && data.tagline.size() <= 180)) &&
@@ -325,6 +368,7 @@ service cloud.firestore {
         (!('support_phone' in data) || (data.support_phone is string && data.support_phone.size() <= 40)) &&
         (!('default_country' in data) || (data.default_country is string && data.default_country.size() <= 64)) &&
         (!('emirates' in data) || (data.emirates is list && data.emirates.size() <= 20)) &&
+        (!('hero_scroll_seconds' in data) || (data.hero_scroll_seconds is number && data.hero_scroll_seconds >= 1 && data.hero_scroll_seconds <= 30)) &&
         data.updated_at is timestamp;
     }
 
@@ -481,6 +525,40 @@ service cloud.firestore {
         incoming().created_at == existing().created_at &&
         incoming().updated_at == request.time;
       allow delete: if isValidId(brandId) && hasStaffRole(['SUPER_ADMIN', 'STORE_MANAGER']);
+    }
+
+    // 5b. Starter Bundles
+    match /bundles/{bundleId} {
+      allow get: if isValidId(bundleId) && (existing().active == true || isAdmin());
+      allow list: if resource.data.active == true || isAdmin();
+      allow create: if isValidId(bundleId) &&
+        hasStaffRole(['SUPER_ADMIN', 'STORE_MANAGER']) &&
+        isValidStarterBundle(incoming()) &&
+        incoming().created_at == request.time &&
+        incoming().updated_at == request.time;
+      allow update: if isValidId(bundleId) &&
+        hasStaffRole(['SUPER_ADMIN', 'STORE_MANAGER']) &&
+        isValidStarterBundle(incoming()) &&
+        incoming().created_at == existing().created_at &&
+        incoming().updated_at == request.time;
+      allow delete: if isValidId(bundleId) && hasStaffRole(['SUPER_ADMIN', 'STORE_MANAGER']);
+    }
+
+    // 5c. Home Showcase Cards
+    match /showcase_cards/{cardId} {
+      allow get: if isValidId(cardId) && (existing().active == true || isAdmin());
+      allow list: if resource.data.active == true || isAdmin();
+      allow create: if isValidId(cardId) &&
+        hasStaffRole(['SUPER_ADMIN', 'STORE_MANAGER']) &&
+        isValidShowcaseCard(incoming()) &&
+        incoming().created_at == request.time &&
+        incoming().updated_at == request.time;
+      allow update: if isValidId(cardId) &&
+        hasStaffRole(['SUPER_ADMIN', 'STORE_MANAGER']) &&
+        isValidShowcaseCard(incoming()) &&
+        incoming().created_at == existing().created_at &&
+        incoming().updated_at == request.time;
+      allow delete: if isValidId(cardId) && hasStaffRole(['SUPER_ADMIN', 'STORE_MANAGER']);
     }
 
     // 6. Carts

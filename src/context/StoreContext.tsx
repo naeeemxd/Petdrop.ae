@@ -13,6 +13,8 @@ import {
   SEED_CATEGORIES,
   SEED_PRODUCTS,
   SEED_REVIEWS,
+  SEED_SHOWCASE_CARDS,
+  SEED_STARTER_BUNDLES,
 } from '../data/seedCatalog';
 import { auth, googleProvider } from '../firebase/client';
 import {
@@ -32,7 +34,9 @@ import type {
   Product,
   ProductVariant,
   Review,
+  ShowcaseCard,
   StaffRole,
+  StarterBundle,
   StoreSettings,
 } from '../types/petdrop';
 
@@ -54,6 +58,8 @@ interface StoreContextValue {
   products: Product[];
   categories: Category[];
   brands: Brand[];
+  starterBundles: StarterBundle[];
+  showcaseCards: ShowcaseCard[];
   banners: Banner[];
   reviews: Review[];
   settings: StoreSettings;
@@ -137,6 +143,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       products: SEED_PRODUCTS,
       categories: SEED_CATEGORIES,
       brands: SEED_BRANDS,
+      starterBundles: SEED_STARTER_BUNDLES,
+      showcaseCards: SEED_SHOWCASE_CARDS,
       banners: SEED_BANNERS,
       settings: DEFAULT_STORE_SETTINGS,
       reviews: SEED_REVIEWS,
@@ -309,6 +317,8 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       products: catalogData?.products || SEED_PRODUCTS,
       categories: catalogData?.categories || SEED_CATEGORIES,
       brands: catalogData?.brands || SEED_BRANDS,
+      starterBundles: catalogData?.starterBundles || SEED_STARTER_BUNDLES,
+      showcaseCards: catalogData?.showcaseCards || SEED_SHOWCASE_CARDS,
       banners: catalogData?.banners || SEED_BANNERS,
       reviews: catalogData?.reviews || SEED_REVIEWS,
       settings,

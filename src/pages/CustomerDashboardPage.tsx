@@ -1,4 +1,4 @@
-import React, { useEffect, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useLocation, useNavigate } from 'react-router-dom';
 import {
   FileText,
@@ -9,9 +9,11 @@ import {
   ShieldCheck,
   Star,
   Trash2,
+  Truck,
   User as UserIcon,
 } from 'lucide-react';
 import { doc, getDoc, serverTimestamp, updateDoc } from 'firebase/firestore';
+import { DeliveryTrackingCard } from '../components/orders/DeliveryTrackingCard';
 import { useStore } from '../context/StoreContext';
 import { db } from '../firebase/client';
 import {
@@ -64,11 +66,18 @@ export function CustomerDashboardPage() {
     return 'overview';
   };
 
+  const searchParams = useMemo(() => new URLSearchParams(location.search), [location.search]);
+  const queryTracking = (searchParams.get('tracking') || '').trim();
+  const queryOrder = (searchParams.get('order') || '').trim();
+
   const [activeTab, setActiveTab] = useState<AccountTab>(deriveTab);
   const [orders, setOrders] = useState<Order[]>([]);
   const [addresses, setAddresses] = useState<CustomerAddress[]>([]);
   const [prescriptions, setPrescriptions] = useState<Prescription[]>([]);
   const [loading, setLoading] = useState(false);
+  const [selectedTrackingNumber, setSelectedTrackingNumber] = useState(queryTracking);
+  const [autoTrackRequested, setAutoTrackRequested] = useState(Boolean(queryTracking));
+  const trackingPanelRef = useRef<HTMLDivElement | null>(null);
 
   // Profile fields
   const [displayName, setDisplayName] = useState('');
@@ -90,6 +99,26 @@ export function CustomerDashboardPage() {
   useEffect(() => {
     setActiveTab(deriveTab());
   }, [location.pathname]);
+
+  useEffect(() => {
+    if (queryTracking) {
+      setSelectedTrackingNumber(queryTracking);
+      setAutoTrackRequested(true);
+    }
+  }, [queryTracking]);
+
+  useEffect(() => {
+    if (!queryOrder || orders.length === 0) return;
+    const matched = orders.find(
+      (o) =>
+        o.order_number.toLowerCase() === queryOrder.toLowerCase() ||
+        o.id.toLowerCase() === queryOrder.toLowerCase(),
+    );
+    if (matched?.tracking_number) {
+      setSelectedTrackingNumber(matched.tracking_number);
+      setAutoTrackRequested(true);
+    }
+  }, [queryOrder, orders]);
 
   const loadAccountData = async () => {
     if (!user) return;
@@ -119,18 +148,35 @@ export function CustomerDashboardPage() {
     void loadAccountData();
   }, [user]);
 
+  const handleTrackOrderDelivery = (trackingNum: string) => {
+    const clean = trackingNum.trim();
+    if (!clean) return;
+    setSelectedTrackingNumber(clean);
+    setAutoTrackRequested(true);
+    trackingPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
+  };
+
   if (!authReady) {
     return <div className="max-w-5xl mx-auto p-12 text-sm text-[#8A928C]">Loading account...</div>;
   }
 
   if (!user) {
+    const isOrdersRoute = location.pathname.includes('/orders');
     return (
-      <div className="max-w-xl mx-auto px-4 py-16">
-        <div className="bg-white border border-[#E5E9E3] rounded-2xl p-8 text-center space-y-4">
+      <div className="max-w-3xl mx-auto px-4 py-12 space-y-6">
+        {isOrdersRoute && (
+          <DeliveryTrackingCard
+            initialTrackingNumber={queryTracking}
+            autoLookup={Boolean(queryTracking)}
+            title="Track Delivery (Max Express UAE)"
+            subtitle="Enter your Max Express airwaybill / booking number to see live shipment milestones and history."
+          />
+        )}
+        <div className="bg-white border border-[#E5E9E3] rounded-2xl p-8 text-center space-y-4 max-w-xl mx-auto">
           <UserIcon className="w-10 h-10 text-[#285943] mx-auto" />
           <h1 className="text-2xl font-bold text-[#303A34]">Customer Account</h1>
           <p className="text-sm text-[#8A928C]">
-            Sign in with Google to track orders, manage UAE delivery addresses, save wishlists, and upload veterinary prescriptions.
+            Sign in with Google to view your PetDrop order history, manage UAE delivery addresses, save wishlists, and upload veterinary prescriptions.
           </p>
           <button
             type="button"
@@ -302,21 +348,58 @@ export function CustomerDashboardPage() {
 
               {orders[0] && (
                 <div className="bg-white border border-[#E5E9E3] rounded-2xl p-6 space-y-3">
-                  <div className="flex items-center justify-between">
+                  <div className="flex flex-wrap items-center justify-between gap-2">
                     <h2 className="text-base font-bold">Latest Order · {orders[0].order_number}</h2>
                     <span className="text-xs font-semibold text-[#285943]">{orders[0].order_status}</span>
                   </div>
                   <p className="text-sm text-[#8A928C] tabular-nums">
                     {orders[0].items.length} item(s) · {formatPrice(orders[0].total)} · Payment: {orders[0].payment_status}
                   </p>
+                  {orders[0].tracking_number && (
+                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E5E9E3]">
+                      <span className="text-xs text-[#303A34]">
+                        {orders[0].courier_name || 'Max Express UAE'} · Tracking #
+                        <strong className="font-mono ml-1">{orders[0].tracking_number}</strong>
+                      </span>
+                      <button
+                        type="button"
+                        onClick={() => {
+                          setSelectedTrackingNumber(orders[0].tracking_number || '');
+                          setAutoTrackRequested(true);
+                          navigate(`/account/orders?tracking=${encodeURIComponent(orders[0].tracking_number || '')}`);
+                        }}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#285943] text-white text-xs font-semibold hover:bg-[#1E4433]"
+                      >
+                        <Truck className="w-3.5 h-3.5" />
+                        Track Delivery
+                      </button>
+                    </div>
+                  )}
                 </div>
               )}
             </div>
           )}
 
           {activeTab === 'orders' && (
-            <div className="space-y-4">
-              <h1 className="text-2xl font-bold text-[#303A34]">Orders & Tracking</h1>
+            <div className="space-y-5">
+              <div className="flex flex-wrap items-center justify-between gap-2">
+                <h1 className="text-2xl font-bold text-[#303A34]">Orders & Tracking</h1>
+                {queryOrder && (
+                  <p className="text-xs text-[#8A928C]">
+                    Lookup filter: <strong className="text-[#303A34]">{queryOrder}</strong>
+                  </p>
+                )}
+              </div>
+
+              <div ref={trackingPanelRef}>
+                <DeliveryTrackingCard
+                  initialTrackingNumber={selectedTrackingNumber}
+                  autoLookup={autoTrackRequested}
+                  title="Track Delivery (Max Express UAE)"
+                  subtitle="Enter your Max Express airwaybill / booking number or click Track Delivery on any dispatched order below."
+                />
+              </div>
+
               {orders.length === 0 ? (
                 <div className="bg-white border border-[#E5E9E3] rounded-2xl p-10 text-center space-y-3">
                   <p className="text-sm text-[#8A928C]">You have not placed any orders yet.</p>
@@ -353,6 +436,25 @@ export function CustomerDashboardPage() {
                         )}
                       </div>
                     </div>
+
+                    {order.tracking_number && (
+                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[#F6F3E9] border border-[#E5E9E3] px-4 py-2.5 text-xs">
+                        <div className="flex items-center gap-2 text-[#303A34]">
+                          <Truck className="w-4 h-4 text-[#285943] shrink-0" />
+                          <span>
+                            Courier: <strong>{order.courier_name || 'Max Express UAE'}</strong> · Tracking #
+                            <strong className="font-mono ml-1 text-[#1F4A38]">{order.tracking_number}</strong>
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => handleTrackOrderDelivery(order.tracking_number || '')}
+                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#285943] text-white font-semibold hover:bg-[#1E4433] transition-colors cursor-pointer"
+                        >
+                          Track Delivery
+                        </button>
+                      </div>
+                    )}
 
                     <div className="space-y-1.5 text-xs">
                       {order.items.map((item, idx) => (

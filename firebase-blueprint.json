@@ -41,6 +41,7 @@
         "sku": { "type": "string", "minLength": 2, "maxLength": 64 },
         "brand_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
         "category_id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "category_ids": { "type": "array", "description": "Optional list of up to 10 category IDs when an item belongs to multiple categories." },
         "pet_type": { "type": "string", "enum": ["dog", "cat", "both", "small_pet"] },
         "product_type": { "type": "string", "enum": ["food", "medicine", "supplement", "grooming", "toy", "accessory", "hygiene"] },
         "description": { "type": "string", "maxLength": 4000 },
@@ -77,6 +78,9 @@
         "parent_id": { "type": "string", "maxLength": 128 },
         "display_order": { "type": "number" },
         "active": { "type": "boolean" },
+        "card_subtitle": { "type": "string", "maxLength": 80 },
+        "card_cta_label": { "type": "string", "maxLength": 32 },
+        "card_theme": { "type": "string", "enum": ["amber", "forest", "sage", "sand"] },
         "created_at": { "type": "string", "format": "date-time" },
         "updated_at": { "type": "string", "format": "date-time" }
       },
@@ -169,6 +173,8 @@
         "order_status": { "type": "string", "enum": ["Pending", "Awaiting Payment", "Confirmed", "Processing", "Packed", "Shipped", "Out for Delivery", "Delivered", "Cancelled", "Refunded"] },
         "prescription_status": { "type": "string", "enum": ["Not Required", "Required", "Uploaded", "Under Review", "Approved", "Rejected", "Expired"] },
         "prescription_id": { "type": "string", "maxLength": 128 },
+        "tracking_number": { "type": "string", "maxLength": 64 },
+        "courier_name": { "type": "string", "maxLength": 80 },
         "server_signature": { "type": "string", "maxLength": 256 },
         "timeline": { "type": "array" },
         "created_at": { "type": "string", "format": "date-time" },
@@ -288,15 +294,28 @@
     },
     "Banner": {
       "title": "Banner",
-      "description": "Admin-managed promotional banner or announcement bar.",
+      "description": "Admin-managed promotional banner, split deal card, Pet Care tip card, or announcement bar.",
       "type": "object",
       "properties": {
-        "placement": { "type": "string", "enum": ["announcement", "homepage_promo"] },
+        "placement": {
+          "type": "string",
+          "enum": [
+            "hero_slide",
+            "announcement",
+            "weekly_deals",
+            "subscribe_save",
+            "homepage_promo",
+            "pet_care_tip",
+            "section_marker"
+          ]
+        },
         "headline": { "type": "string", "minLength": 2, "maxLength": 160 },
         "description": { "type": "string", "maxLength": 400 },
         "cta_label": { "type": "string", "maxLength": 60 },
         "destination_url": { "type": "string", "maxLength": 300 },
         "image": { "type": "string", "maxLength": 500 },
+        "display_order": { "type": "number" },
+        "secondary_cta_enabled": { "type": "boolean" },
         "active": { "type": "boolean" },
         "starts_at": { "type": "string", "format": "date-time" },
         "ends_at": { "type": "string", "format": "date-time" },
@@ -324,6 +343,7 @@
         "support_phone": { "type": "string", "maxLength": 40 },
         "default_country": { "type": "string", "maxLength": 64 },
         "emirates": { "type": "array" },
+        "hero_scroll_seconds": { "type": "number" },
         "updated_at": { "type": "string", "format": "date-time" }
       },
       "required": ["brand_name", "domain", "currency_code", "vat_rate_percent", "cod_enabled", "restricted_medicine_sales_enabled", "updated_at"]
@@ -398,6 +418,45 @@
         "created_at": { "type": "string", "format": "date-time" }
       },
       "required": ["id", "user_id", "file_name", "file_mime", "content_base64", "size_bytes", "created_at"]
+    },
+    "StarterBundle": {
+      "title": "StarterBundle",
+      "description": "Curated starter product bundle composed of existing catalog items filtered by pet species.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 2, "maxLength": 120 },
+        "slug": { "type": "string", "minLength": 2, "maxLength": 140, "pattern": "^[a-z0-9\\-]+$" },
+        "pet_type": { "type": "string", "enum": ["dog", "cat", "both", "small_pet"] },
+        "product_ids": { "type": "array" },
+        "bundle_price": { "type": "number" },
+        "compare_at_price": { "type": "number" },
+        "description": { "type": "string", "maxLength": 500 },
+        "image": { "type": "string", "maxLength": 500 },
+        "display_order": { "type": "number" },
+        "active": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "slug", "pet_type", "product_ids", "bundle_price", "compare_at_price", "display_order", "active", "created_at", "updated_at"]
+    },
+    "ShowcaseCard": {
+      "title": "ShowcaseCard",
+      "description": "Customizable homepage curved-dome promotional showcase card.",
+      "type": "object",
+      "properties": {
+        "title": { "type": "string", "minLength": 2, "maxLength": 80 },
+        "subtitle": { "type": "string", "maxLength": 100 },
+        "cta_label": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "destination_url": { "type": "string", "minLength": 1, "maxLength": 300 },
+        "theme": { "type": "string", "enum": ["amber", "forest"] },
+        "dome_side": { "type": "string", "enum": ["left", "right"] },
+        "images": { "type": "array" },
+        "display_order": { "type": "number" },
+        "active": { "type": "boolean" },
+        "created_at": { "type": "string", "format": "date-time" },
+        "updated_at": { "type": "string", "format": "date-time" }
+      },
+      "required": ["title", "cta_label", "destination_url", "theme", "dome_side", "images", "display_order", "active", "created_at", "updated_at"]
     }
   },
   "firestore": {
@@ -420,6 +479,14 @@
     "/brands/{brandId}": {
       "schema": { "$ref": "#/entities/Brand" },
       "description": "Trusted pet-care brands."
+    },
+    "/bundles/{bundleId}": {
+      "schema": { "$ref": "#/entities/StarterBundle" },
+      "description": "Admin-curated starter bundles referencing existing products."
+    },
+    "/showcase_cards/{cardId}": {
+      "schema": { "$ref": "#/entities/ShowcaseCard" },
+      "description": "Customizable homepage curved showcase cards managed in Admin."
     },
     "/carts/{userId}": {
       "schema": { "$ref": "#/entities/Cart" },

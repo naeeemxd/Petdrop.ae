@@ -326,3 +326,56 @@ export async function reverseGeocodeCoordinates(
 
   return data as unknown as ReverseGeocodedAddress;
 }
+
+export interface MaxExTrackingStep {
+  label: string;
+  status: 'complete' | 'active' | 'pending';
+}
+
+export interface MaxExTrackingHistoryEntry {
+  date: string;
+  time: string;
+  location: string;
+  activity: string;
+}
+
+export interface MaxExTrackingSummary {
+  fromLocation: string;
+  fromCountry: string;
+  toLocation: string;
+  toCountry: string;
+  currentStatus: string;
+  currentActivity: string;
+}
+
+export interface MaxExTrackingResult {
+  found: boolean;
+  courier: string;
+  courierUrl: string;
+  trackingNumber: string;
+  message?: string;
+  steps: MaxExTrackingStep[];
+  summary?: MaxExTrackingSummary;
+  history: MaxExTrackingHistoryEntry[];
+  fetchedAt: string;
+}
+
+export async function trackMaxExDelivery(
+  trackingNumber: string,
+): Promise<MaxExTrackingResult> {
+  const cleaned = trackingNumber.trim();
+  const res = await fetch('/api/v1/tracking/maxex/', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ tracking_number: cleaned }),
+  });
+  const data = await safeParseJson(res);
+  if (!res.ok) {
+    const msg =
+      (typeof data?.message === 'string' && data.message) ||
+      (typeof data?.error === 'string' && data.error) ||
+      `Could not look up Max Express tracking (HTTP ${res.status}).`;
+    throw new Error(msg);
+  }
+  return data as unknown as MaxExTrackingResult;
+}

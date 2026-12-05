@@ -5,11 +5,15 @@ import type {
   Coupon,
   Product,
   Review,
+  ShowcaseCard,
+  StarterBundle,
   StoreSettings,
 } from '../types/petdrop';
 
 export const HERO_MEDIA = {
   heroMain: '/src/assets/images/hero_pets_editorial_1796172768394.jpg',
+  heroCatSunlit: '/src/assets/images/hero_cat_sunlit_villa_1796500344875.jpg',
+  heroPetsMorning: '/src/assets/images/hero_pets_morning_nutrition_1796500345587.jpg',
   promoVet: '/src/assets/images/promo_vet_care_1796172770430.jpg',
   foodStudio: '/src/assets/images/cat_dog_food_bowl_1796172768122.jpg',
   salmonDogFood: '/src/assets/images/product_salmon_dog_food_1796180459103.jpg',
@@ -27,6 +31,11 @@ export const HERO_MEDIA = {
   harnessCollar: '/src/assets/images/product_harness_collar_1796180195620.jpg',
   waterFountain: '/src/assets/images/product_water_fountain_1796180196445.jpg',
   dentalChews: '/src/assets/images/product_dental_chews_1796180196804.jpg',
+  portraitDog: '/src/assets/images/pet_portrait_dog_1796416583232.jpg',
+  portraitCat: '/src/assets/images/pet_portrait_cat_1796416582980.jpg',
+  portraitBird: '/src/assets/images/pet_portrait_bird_1796416583875.jpg',
+  portraitFish: '/src/assets/images/pet_portrait_fish_1796416584105.jpg',
+  portraitRabbit: '/src/assets/images/pet_portrait_rabbit_1796416583051.jpg',
 };
 
 export const DEFAULT_STORE_SETTINGS: StoreSettings = {
@@ -54,6 +63,7 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
     'Ras Al Khaimah',
     'Fujairah',
   ],
+  hero_scroll_seconds: 3,
 };
 
 export const SEED_CATEGORIES: Category[] = [
@@ -65,6 +75,9 @@ export const SEED_CATEGORIES: Category[] = [
     image: HERO_MEDIA.salmonDogFood,
     display_order: 1,
     active: true,
+    card_theme: 'amber',
+    card_subtitle: 'Dry · Wet · Vet Diet',
+    card_cta_label: 'Shop Food',
   },
   {
     id: 'cat-cat-food',
@@ -74,6 +87,9 @@ export const SEED_CATEGORIES: Category[] = [
     image: HERO_MEDIA.indoorCatFood,
     display_order: 2,
     active: true,
+    card_theme: 'forest',
+    card_subtitle: 'Indoor · Kitten · Hairball',
+    card_cta_label: 'Shop Food',
   },
   {
     id: 'cat-medicines',
@@ -83,6 +99,9 @@ export const SEED_CATEGORIES: Category[] = [
     image: HERO_MEDIA.vetMedicinePack,
     display_order: 3,
     active: true,
+    card_theme: 'forest',
+    card_subtitle: 'Rx · Vet Pharmacy',
+    card_cta_label: 'View Care',
   },
   {
     id: 'cat-vitamins',
@@ -92,6 +111,9 @@ export const SEED_CATEGORIES: Category[] = [
     image: HERO_MEDIA.omegaDrops,
     display_order: 4,
     active: true,
+    card_theme: 'amber',
+    card_subtitle: 'Omega · Immunity · Coat',
+    card_cta_label: 'Shop Vitamins',
   },
   {
     id: 'cat-supplements',
@@ -101,6 +123,9 @@ export const SEED_CATEGORIES: Category[] = [
     image: HERO_MEDIA.jointProbioticJar,
     display_order: 5,
     active: true,
+    card_theme: 'sage',
+    card_subtitle: 'Joints · Probiotics',
+    card_cta_label: 'Shop Support',
   },
   {
     id: 'cat-grooming',
@@ -110,6 +135,9 @@ export const SEED_CATEGORIES: Category[] = [
     image: HERO_MEDIA.groomingStudio,
     display_order: 6,
     active: true,
+    card_theme: 'sand',
+    card_subtitle: 'Shampoos · Brushes',
+    card_cta_label: 'Shop Care',
   },
   {
     id: 'cat-toys',
@@ -119,6 +147,9 @@ export const SEED_CATEGORIES: Category[] = [
     image: HERO_MEDIA.catScratcher,
     display_order: 7,
     active: true,
+    card_theme: 'amber',
+    card_subtitle: 'Play · Scratchers',
+    card_cta_label: 'Shop Toys',
   },
   {
     id: 'cat-accessories',
@@ -128,6 +159,9 @@ export const SEED_CATEGORIES: Category[] = [
     image: HERO_MEDIA.ceramicBowls,
     display_order: 8,
     active: true,
+    card_theme: 'forest',
+    card_subtitle: 'Leashes · Bowls · Collars',
+    card_cta_label: 'Shop Gear',
   },
   {
     id: 'cat-hygiene',
@@ -137,6 +171,9 @@ export const SEED_CATEGORIES: Category[] = [
     image: HERO_MEDIA.pawBalmTin,
     display_order: 9,
     active: true,
+    card_theme: 'sage',
+    card_subtitle: 'Litter · Balms · Dental',
+    card_cta_label: 'Shop Hygiene',
   },
   {
     id: 'cat-treats',
@@ -146,6 +183,9 @@ export const SEED_CATEGORIES: Category[] = [
     image: HERO_MEDIA.freezeDriedTreats,
     display_order: 10,
     active: true,
+    card_theme: 'sand',
+    card_subtitle: 'Freeze-Dried · Training',
+    card_cta_label: 'Shop Treats',
   },
 ];
 
@@ -194,11 +234,61 @@ export const SEED_BRANDS: Brand[] = [
 
 export const SEED_BANNERS: Banner[] = [
   {
+    id: 'hero-slide-1',
+    placement: 'hero_slide',
+    headline: 'Sunlit Living Room — Golden Retriever & Cat',
+    description: 'Golden Retriever dog and British Shorthair cat resting calmly in sunlit UAE home',
+    image: HERO_MEDIA.heroMain,
+    display_order: 1,
+    active: true,
+  },
+  {
+    id: 'hero-slide-2',
+    placement: 'hero_slide',
+    headline: 'Morning Nutrition — Patio Dog & Tabby Cat',
+    description: 'Happy Golden Retriever dog and tabby cat enjoying morning nutrition on a sunlit UAE patio',
+    image: HERO_MEDIA.heroPetsMorning,
+    display_order: 2,
+    active: true,
+  },
+  {
+    id: 'hero-slide-3',
+    placement: 'hero_slide',
+    headline: 'Cozy Villa Corner — British Shorthair Cat',
+    description: 'Affectionate ginger British Shorthair cat beside an olive tree in a sunlit modern villa',
+    image: HERO_MEDIA.heroCatSunlit,
+    display_order: 3,
+    active: true,
+  },
+  {
     id: 'banner-announcement-1',
     placement: 'announcement',
     headline: 'Complimentary UAE delivery on orders above AED 150 · Same-day Dubai dispatch before 3 PM',
     cta_label: 'Shop Now',
     destination_url: '/shop',
+    display_order: 1,
+    active: true,
+  },
+  {
+    id: 'banner-weekly-deals-1',
+    placement: 'weekly_deals',
+    headline: 'Weekly Deals – Up to 30% off',
+    cta_label: 'Shop Weekly Offers',
+    destination_url: '/shop?offers=true',
+    image: HERO_MEDIA.salmonDogFood,
+    display_order: 1,
+    secondary_cta_enabled: true,
+    active: true,
+  },
+  {
+    id: 'banner-subscribe-save-1',
+    placement: 'subscribe_save',
+    headline: 'Subscribe & Save 10%',
+    description: 'on recurring food orders',
+    cta_label: 'Explore Food Subscriptions',
+    destination_url: '/shop?type=food',
+    image: HERO_MEDIA.portraitCat,
+    display_order: 2,
     active: true,
   },
   {
@@ -208,8 +298,40 @@ export const SEED_BANNERS: Banner[] = [
     description:
       'Authentic manufacturer-sealed supplements, dermatology shampoos, and pharmacist-reviewed veterinary care across all seven Emirates.',
     cta_label: 'Explore Pet Care',
-    destination_url: '/shop?type=supplement',
+    destination_url: '/care',
     image: HERO_MEDIA.promoVet,
+    display_order: 1,
+    secondary_cta_enabled: true,
+    active: true,
+  },
+  {
+    id: 'tip-summer-cooling',
+    placement: 'pet_care_tip',
+    headline: 'Keeping Dogs Cool in Summer',
+    cta_label: 'Read More',
+    destination_url: '/care',
+    image: HERO_MEDIA.portraitDog,
+    display_order: 1,
+    active: true,
+  },
+  {
+    id: 'tip-indoor-cats',
+    placement: 'pet_care_tip',
+    headline: 'Best Food for Indoor Cats',
+    cta_label: 'Read More',
+    destination_url: '/care',
+    image: HERO_MEDIA.indoorCatFood,
+    display_order: 2,
+    active: true,
+  },
+  {
+    id: 'tip-puppy-feeding',
+    placement: 'pet_care_tip',
+    headline: 'How Much Should My Puppy Eat?',
+    cta_label: 'Read More',
+    destination_url: '/care',
+    image: HERO_MEDIA.salmonDogFood,
+    display_order: 3,
     active: true,
   },
 ];
@@ -859,5 +981,82 @@ export const SEED_REVIEWS: Review[] = [
       'Gentle scent, rinses cleanly, and completely calmed dry flaky skin on our rescue terrier.',
     verified_purchase: true,
     approved: true,
+  },
+];
+
+export const SEED_STARTER_BUNDLES: StarterBundle[] = [
+  {
+    id: 'bundle-puppy-starter',
+    title: 'Puppy Starter Kit',
+    slug: 'puppy-starter-kit',
+    pet_type: 'dog',
+    product_ids: ['prod-verdant-salmon-dog', 'prod-botanica-oat-shampoo'],
+    bundle_price: 129,
+    compare_at_price: 169,
+    description: 'Complete everyday nutrition and gentle coat care starter pack for dogs.',
+    image: HERO_MEDIA.portraitDog,
+    display_order: 1,
+    active: true,
+  },
+  {
+    id: 'bundle-kitten-starter',
+    title: 'Kitten Starter Kit',
+    slug: 'kitten-starter-kit',
+    pet_type: 'cat',
+    product_ids: ['prod-verdant-indoor-cat', 'prod-dune-wool-ball'],
+    bundle_price: 119,
+    compare_at_price: 159,
+    description: 'Indoor feline nutrition paired with natural Merino play.',
+    image: HERO_MEDIA.portraitCat,
+    display_order: 2,
+    active: true,
+  },
+  {
+    id: 'bundle-senior-dog-care',
+    title: 'Senior Dog Care Bundle',
+    slug: 'senior-dog-care-bundle',
+    pet_type: 'dog',
+    product_ids: ['prod-verdant-salmon-dog', 'prod-nordic-hip-joint'],
+    bundle_price: 149,
+    compare_at_price: 169,
+    description: 'Daily salmon nutrition with glucosamine and green-lipped mussel mobility chews.',
+    image: HERO_MEDIA.jointProbioticJar,
+    display_order: 3,
+    active: true,
+  },
+];
+
+export const SEED_SHOWCASE_CARDS: ShowcaseCard[] = [
+  {
+    id: 'showcase-dog-accessories',
+    title: 'Dog Accessories',
+    subtitle: 'Collars · Leashes · Bowls',
+    cta_label: 'Shop Gear',
+    destination_url: '/shop?category=cat-accessories',
+    theme: 'amber',
+    dome_side: 'left',
+    images: [
+      HERO_MEDIA.harnessCollar,
+      HERO_MEDIA.accessoriesStudio,
+      HERO_MEDIA.ceramicBowls,
+    ],
+    display_order: 1,
+    active: true,
+  },
+  {
+    id: 'showcase-pet-care',
+    title: 'Pet Care',
+    subtitle: 'Shampoos · Brushes · Balms',
+    cta_label: 'Explore Care',
+    destination_url: '/shop?category=cat-grooming',
+    theme: 'forest',
+    dome_side: 'right',
+    images: [
+      HERO_MEDIA.pawBalmTin,
+      HERO_MEDIA.groomingStudio,
+      HERO_MEDIA.omegaDrops,
+    ],
+    display_order: 2,
+    active: true,
   },
 ];

@@ -26,6 +26,7 @@ import {
   submitProductReview,
 } from '../services/firestoreService';
 import type { Prescription } from '../types/petdrop';
+import { getProductCategoryIds } from '../utils/catalogHelpers';
 import { prepareImageForUpload, readFileAsDataUrl } from '../utils/imageUpload';
 
 export function ProductDetailPage() {
@@ -131,7 +132,10 @@ export function ProductDetailPage() {
   }
 
   const brand = brands.find((b) => b.id === product.brand_id);
-  const category = categories.find((c) => c.id === product.category_id);
+  const productCategoryIds = getProductCategoryIds(product);
+  const productCategories = productCategoryIds
+    .map((cid) => categories.find((c) => c.id === cid))
+    .filter((c): c is NonNullable<typeof c> => Boolean(c));
   const activeVariant = product.variants[selectedVariantIdx];
   const displayPrice = activeVariant ? activeVariant.price : product.price;
   const compareAt = activeVariant?.compare_at_price ?? product.compare_at_price;
@@ -141,7 +145,13 @@ export function ProductDetailPage() {
 
   const productReviews = reviews.filter((r) => r.product_id === product.id && r.approved);
   const related = products
-    .filter((p) => p.id !== product.id && p.published && (p.category_id === product.category_id || p.pet_type === product.pet_type))
+    .filter(
+      (p) =>
+        p.id !== product.id &&
+        p.published &&
+        (getProductCategoryIds(p).some((cid) => productCategoryIds.includes(cid)) ||
+          p.pet_type === product.pet_type),
+    )
     .slice(0, 3);
 
   const relevantPrescriptions = product.prescription_required
@@ -285,14 +295,19 @@ export function ProductDetailPage() {
       />
 
       {/* Breadcrumbs */}
-      <nav aria-label="Breadcrumb" className="text-xs text-[#8A928C] flex items-center gap-2">
+      <nav aria-label="Breadcrumb" className="text-xs text-[#8A928C] flex flex-wrap items-center gap-2">
         <Link to="/" className="hover:text-[#285943]">Home</Link>
         <span>/</span>
-        {category && (
+        {productCategories.length > 0 && (
           <>
-            <Link to={`/shop?category=${category.id}`} className="hover:text-[#285943]">
-              {category.name}
-            </Link>
+            {productCategories.map((cat, idx) => (
+              <React.Fragment key={cat.id}>
+                {idx > 0 && <span aria-hidden="true">·</span>}
+                <Link to={`/shop?category=${cat.id}`} className="hover:text-[#285943]">
+                  {cat.name}
+                </Link>
+              </React.Fragment>
+            ))}
             <span>/</span>
           </>
         )}
@@ -361,6 +376,19 @@ export function ProductDetailPage() {
             <h1 className="text-2xl sm:text-3xl font-extrabold text-[#303A34] text-balance">
               {product.name}
             </h1>
+            {productCategories.length > 0 && (
+              <div className="flex flex-wrap items-center gap-1.5 pt-0.5">
+                {productCategories.map((cat) => (
+                  <Link
+                    key={cat.id}
+                    to={`/shop?category=${cat.id}`}
+                    className="px-2.5 py-0.5 rounded-md bg-[#EEF4ED] text-[#285943] text-[11px] font-semibold hover:bg-[#DCEAD9] transition-colors"
+                  >
+                    {cat.name}
+                  </Link>
+                ))}
+              </div>
+            )}
             <div className="flex items-baseline gap-3 pt-1 tabular-nums">
               <span className="text-2xl font-extrabold text-[#285943]">
                 {formatPrice(displayPrice)}
@@ -725,11 +753,16 @@ export function ProductDetailPage() {
 
       {/* Related Products */}
       {related.length > 0 && (
-        <section className="space-y-6">
-          <h2 className="text-2xl font-bold text-[#303A34]">Related Essentials</h2>
-          <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-6">
+        <section className="space-y-4 sm:space-y-6">
+          <h2 className="text-xl sm:text-2xl font-bold text-[#303A34]">Related Essentials</h2>
+          <div className="flex sm:grid overflow-x-auto sm:overflow-visible snap-x snap-mandatory sm:grid-cols-2 lg:grid-cols-3 gap-3 sm:gap-6 pb-2 sm:pb-0 -mx-4 px-4 sm:mx-0 sm:px-0 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
             {related.map((p) => (
-              <ProductCard key={p.id} product={p} />
+              <div
+                key={p.id}
+                className="w-[calc((100%-12px)/2)] sm:w-auto shrink-0 snap-start flex"
+              >
+                <ProductCard product={p} />
+              </div>
             ))}
           </div>
         </section>

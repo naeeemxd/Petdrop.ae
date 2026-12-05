@@ -24,6 +24,7 @@ interface CategoryImageFieldProps {
   image: string;
   onChange: (nextImage: string) => void;
   onNotify: (msg: string, tone?: 'success' | 'error' | 'info') => void;
+  label?: string;
 }
 
 function isSafeImageUrl(raw: string): boolean {
@@ -42,6 +43,7 @@ export function CategoryImageField({
   image,
   onChange,
   onNotify,
+  label = 'Category Image',
 }: CategoryImageFieldProps) {
   const fileInputId = useId();
   const [urlInput, setUrlInput] = useState('');
@@ -88,7 +90,7 @@ export function CategoryImageField({
       <div className="flex flex-wrap items-center justify-between gap-2">
         <div className="flex items-center gap-2">
           <ImagePlus className="w-4 h-4 text-[#285943]" />
-          <span className="text-sm font-bold text-[#303A34]">Category Image</span>
+          <span className="text-sm font-bold text-[#303A34]">{label}</span>
         </div>
         <div className="flex items-center gap-2">
           <label

@@ -33,6 +33,7 @@ import {
 } from 'lucide-react';
 import { AdminCategoriesPanel } from '../components/admin/AdminCategoriesPanel';
 import { AdminHomeSectionsPanel } from '../components/admin/AdminHomeSectionsPanel';
+import { AdminInventoryPanel } from '../components/admin/AdminInventoryPanel';
 import { AdminOrdersPanel } from '../components/admin/AdminOrdersPanel';
 import { AdminPrescriptionsQueue } from '../components/admin/AdminPrescriptionsQueue';
 import { AdminShowcaseCardsPanel } from '../components/admin/AdminShowcaseCardsPanel';
@@ -61,7 +62,6 @@ import {
   syncAdminProductToServer,
 } from '../services/apiClient';
 import {
-  adminAdjustStock,
   adminDeleteBrand,
   adminDeleteProduct,
   adminFetchAllOperationalData,
@@ -218,7 +218,7 @@ export function AdminDashboardPage() {
   }, [user, staffRole]);
 
   useEffect(() => {
-    if ((tab === 'prescriptions' || tab === 'orders') && user && staffRole) {
+    if ((tab === 'prescriptions' || tab === 'orders' || tab === 'inventory') && user && staffRole) {
       void loadOperationalData();
     }
   }, [tab, user, staffRole]);
@@ -1642,53 +1642,19 @@ export function AdminDashboardPage() {
         )}
 
         {tab === 'inventory' && (
-          <div className="space-y-6">
-            <div className="bg-white border border-[#E5E9E3] rounded-xl overflow-x-auto">
-              <table className="w-full text-sm text-left">
-                <thead className="bg-[#EEF4ED] text-xs text-[#285943]">
-                  <tr>
-                    <th className="px-4 py-3">SKU</th>
-                    <th className="px-4 py-3">Product</th>
-                    <th className="px-4 py-3 text-right">On Hand</th>
-                    <th className="px-4 py-3">Quick Restock</th>
-                  </tr>
-                </thead>
-                <tbody className="divide-y divide-[#E5E9E3] tabular-nums">
-                  {products.map((p) => (
-                    <tr key={p.id}>
-                      <td className="px-4 py-3 font-mono text-xs">{p.sku}</td>
-                      <td className="px-4 py-3 font-semibold">{p.name}</td>
-                      <td className="px-4 py-3 text-right">{p.stock}</td>
-                      <td className="px-4 py-3">
-                        <button
-                          type="button"
-                          onClick={async () => {
-                            await adminAdjustStock(p.id, p.sku, p.stock + 10, 10, 'restock', user.uid, 'Admin +10 restock');
-                            refetchCatalog();
-                            void loadOperationalData();
-                            pushToast(`Added +10 stock to ${p.sku}.`);
-                          }}
-                          className="px-3 py-1 rounded-lg bg-[#EEF4ED] text-[#285943] text-xs font-semibold"
-                        >
-                          +10 Units
-                        </button>
-                      </td>
-                    </tr>
-                  ))}
-                </tbody>
-              </table>
-            </div>
-            {movements.length > 0 && (
-              <div className="bg-white border border-[#E5E9E3] rounded-xl p-5 space-y-2">
-                <h3 className="text-sm font-bold">Recent Stock Movements ({inventory.length} SKUs tracked)</h3>
-                {movements.slice(0, 8).map((m) => (
-                  <p key={m.id} className="text-xs text-[#303A34]/80">
-                    <span className="font-mono">{m.sku}</span> · {m.delta > 0 ? `+${m.delta}` : m.delta} · {m.reason} ({m.note})
-                  </p>
-                ))}
-              </div>
-            )}
-          </div>
+          <AdminInventoryPanel
+            products={products}
+            categories={categories}
+            inventory={inventory}
+            movements={movements}
+            actorUid={user.uid}
+            formatPrice={formatPrice}
+            onRefreshAll={async () => {
+              refetchCatalog();
+              await loadOperationalData();
+            }}
+            onNotify={pushToast}
+          />
         )}
 
         {tab === 'prescriptions' && (
@@ -1889,6 +1855,39 @@ export function AdminDashboardPage() {
                   className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
                 />
               </div>
+              <div>
+                <label className="block text-xs text-[#8A928C] mb-1">Telegram Chat ID 1 (Primary / Comma-separated)</label>
+                <input
+                  type="text"
+                  value={settingsDraft.telegram_chat_id ?? ''}
+                  onChange={(e) =>
+                    setSettingsDraft({
+                      ...settingsDraft,
+                      telegram_chat_id: e.target.value,
+                    })
+                  }
+                  placeholder="e.g. 123456789 or -1001234567890"
+                  className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[#8A928C] mb-1">Telegram Chat ID 2 (Second Chat ID)</label>
+                <input
+                  type="text"
+                  value={settingsDraft.telegram_chat_id_2 ?? ''}
+                  onChange={(e) =>
+                    setSettingsDraft({
+                      ...settingsDraft,
+                      telegram_chat_id_2: e.target.value,
+                    })
+                  }
+                  placeholder="e.g. 987654321 or partner admin ID"
+                  className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
+              </div>
+            </div>
+            <div className="p-3 bg-[#F0F7F4] border border-[#A8C99A]/50 rounded-lg text-xs text-[#285943]">
+              💡 <strong>Multi-Chat Telegram Alerts:</strong> When an order is created, notifications are dispatched to both Telegram Chat IDs simultaneously. You can also specify comma-separated IDs in the primary field or configure <code>TELEGRAM_CHAT_ID</code> &amp; <code>TELEGRAM_CHAT_ID_2</code> environment variables.
             </div>
 
             <div className="space-y-3 pt-2 border-t border-[#E5E9E3]">

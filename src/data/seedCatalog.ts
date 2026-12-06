@@ -64,6 +64,8 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
     'Fujairah',
   ],
   hero_scroll_seconds: 3,
+  telegram_chat_id: '',
+  telegram_chat_id_2: '',
 };
 
 export const SEED_CATEGORIES: Category[] = [

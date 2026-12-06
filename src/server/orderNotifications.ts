@@ -48,6 +48,8 @@ export interface DispatchOrderNotificationsInput {
   eventType?: string;
   order?: OrderNotificationPayload;
   defaultAdminEmail: string;
+  telegramChatIds?: string | string[];
+  telegramChatId2?: string;
 }
 
 export interface DispatchNotificationResult {
@@ -62,6 +64,9 @@ export interface DispatchNotificationResult {
   customer_email_sent: boolean;
   telegram_mode: 'telegram_bot' | 'not_configured';
   telegram_sent: boolean;
+  telegram_sent_count?: number;
+  telegram_total_recipients?: number;
+  telegram_chat_ids?: string[];
 }
 
 export function sanitizeHeaderText(value: unknown, maxLen = 160): string {
@@ -352,39 +357,112 @@ async function sendEmailViaConfiguredProvider(
   return false;
 }
 
-export async function sendTelegramOrderMessage(text: string): Promise<{
-  mode: 'telegram_bot' | 'not_configured';
-  sent: boolean;
-}> {
-  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
-  const chatId = (process.env.TELEGRAM_CHAT_ID || '').trim();
-  if (!botToken || !chatId || botToken.startsWith('YOUR_')) {
-    return { mode: 'not_configured', sent: false };
+export function resolveTelegramChatIds(
+  overrideIds?: string | string[],
+  additionalId?: string,
+): string[] {
+  const rawList: unknown[] = [
+    ...(Array.isArray(overrideIds) ? overrideIds : [overrideIds]),
+    additionalId,
+    process.env.TELEGRAM_CHAT_ID,
+    process.env.TELEGRAM_CHAT_ID_2,
+    process.env.TELEGRAM_SECOND_CHAT_ID,
+    process.env.TELEGRAM_CHAT_IDS,
+  ];
+
+  const uniqueIds = new Set<string>();
+
+  for (const item of rawList) {
+    if (typeof item !== 'string') continue;
+    const tokens = item.split(/[,;\r\n\s]+/);
+    for (const token of tokens) {
+      const trimmed = token.trim();
+      if (trimmed && !trimmed.startsWith('YOUR_') && !trimmed.startsWith('#')) {
+        uniqueIds.add(trimmed);
+      }
+    }
   }
 
-  try {
-    const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({
-        chat_id: chatId,
-        text: text.slice(0, 4000),
-        disable_web_page_preview: true,
-      }),
-      signal: AbortSignal.timeout(8000),
-    });
-    if (!res.ok) {
-      console.warn(`Telegram order notification failed with HTTP ${res.status}`);
-      return { mode: 'telegram_bot', sent: false };
-    }
-    return { mode: 'telegram_bot', sent: true };
-  } catch (err) {
-    console.warn(
-      'Telegram order notification error:',
-      err instanceof Error ? err.message : 'network error',
-    );
-    return { mode: 'telegram_bot', sent: false };
+  return Array.from(uniqueIds);
+}
+
+export interface TelegramSendResult {
+  mode: 'telegram_bot' | 'not_configured';
+  sent: boolean;
+  sent_count: number;
+  total_recipients: number;
+  chat_ids: string[];
+}
+
+export async function sendTelegramOrderMessage(
+  text: string,
+  chatIdsOrOptions?:
+    | string
+    | string[]
+    | { chatIds?: string | string[]; additionalChatId?: string },
+): Promise<TelegramSendResult> {
+  const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
+  let overrideIds: string | string[] | undefined;
+  let additionalId: string | undefined;
+
+  if (typeof chatIdsOrOptions === 'string' || Array.isArray(chatIdsOrOptions)) {
+    overrideIds = chatIdsOrOptions;
+  } else if (chatIdsOrOptions && typeof chatIdsOrOptions === 'object') {
+    overrideIds = chatIdsOrOptions.chatIds;
+    additionalId = chatIdsOrOptions.additionalChatId;
   }
+
+  const chatIds = resolveTelegramChatIds(overrideIds, additionalId);
+
+  if (!botToken || botToken.startsWith('YOUR_') || chatIds.length === 0) {
+    return {
+      mode: 'not_configured',
+      sent: false,
+      sent_count: 0,
+      total_recipients: chatIds.length,
+      chat_ids: chatIds,
+    };
+  }
+
+  const payloadText = text.slice(0, 4000);
+  const outcomes = await Promise.allSettled(
+    chatIds.map(async (chatId) => {
+      const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          chat_id: chatId,
+          text: payloadText,
+          disable_web_page_preview: true,
+        }),
+        signal: AbortSignal.timeout(8000),
+      });
+      if (!res.ok) {
+        throw new Error(`Telegram HTTP ${res.status} for chat_id ${chatId}`);
+      }
+      return chatId;
+    }),
+  );
+
+  let sentCount = 0;
+  for (const outcome of outcomes) {
+    if (outcome.status === 'fulfilled') {
+      sentCount += 1;
+    } else {
+      console.warn(
+        'Telegram order notification delivery error:',
+        outcome.reason instanceof Error ? outcome.reason.message : 'send failed',
+      );
+    }
+  }
+
+  return {
+    mode: 'telegram_bot',
+    sent: sentCount > 0,
+    sent_count: sentCount,
+    total_recipients: chatIds.length,
+    chat_ids: chatIds,
+  };
 }
 
 export async function dispatchOrderNotifications(
@@ -436,8 +514,17 @@ export async function dispatchOrderNotifications(
       : Promise.resolve(false);
 
   const sendTelegramPromise = shouldNotifyAdminAndTelegram
-    ? sendTelegramOrderMessage(plainText)
-    : Promise.resolve({ mode: 'not_configured' as const, sent: false });
+    ? sendTelegramOrderMessage(plainText, {
+        chatIds: input.telegramChatIds,
+        additionalChatId: input.telegramChatId2,
+      })
+    : Promise.resolve({
+        mode: 'not_configured' as const,
+        sent: false,
+        sent_count: 0,
+        total_recipients: 0,
+        chat_ids: [] as string[],
+      });
 
   const [customerOutcome, adminOutcome, telegramOutcome] = await Promise.allSettled([
     sendCustomerPromise,
@@ -461,7 +548,13 @@ export async function dispatchOrderNotifications(
   const telegramResult =
     telegramOutcome.status === 'fulfilled'
       ? telegramOutcome.value
-      : { mode: 'telegram_bot' as const, sent: false };
+      : {
+          mode: 'telegram_bot' as const,
+          sent: false,
+          sent_count: 0,
+          total_recipients: 0,
+          chat_ids: [] as string[],
+        };
 
   return {
     queued: true,
@@ -475,5 +568,8 @@ export async function dispatchOrderNotifications(
     customer_email_sent: customerOutcome.status === 'fulfilled' && customerOutcome.value === true,
     telegram_mode: telegramResult.mode,
     telegram_sent: telegramResult.sent,
+    telegram_sent_count: telegramResult.sent_count,
+    telegram_total_recipients: telegramResult.total_recipients,
+    telegram_chat_ids: telegramResult.chat_ids,
   };
 }

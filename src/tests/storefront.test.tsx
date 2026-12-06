@@ -16,6 +16,7 @@ import {
 import { StoreProvider } from '../context/StoreContext';
 import { AdminCategoriesPanel } from '../components/admin/AdminCategoriesPanel';
 import { AdminHomeSectionsPanel } from '../components/admin/AdminHomeSectionsPanel';
+import { AdminInventoryPanel } from '../components/admin/AdminInventoryPanel';
 import { AdminOrdersPanel } from '../components/admin/AdminOrdersPanel';
 import { AdminPrescriptionsQueue } from '../components/admin/AdminPrescriptionsQueue';
 import { AdminShowcaseCardsPanel } from '../components/admin/AdminShowcaseCardsPanel';
@@ -38,6 +39,8 @@ import { DeliveryTrackingCard } from '../components/orders/DeliveryTrackingCard'
 import {
   buildOrderNotificationContent,
   dispatchOrderNotifications,
+  resolveTelegramChatIds,
+  sendTelegramOrderMessage,
 } from '../server/orderNotifications';
 import {
   isValidTrackingNumber,
@@ -789,6 +792,7 @@ describe('PetDrop Express API Security & Endpoints', () => {
 
     const prevToken = process.env.TELEGRAM_BOT_TOKEN;
     const prevChatId = process.env.TELEGRAM_CHAT_ID;
+    const prevChatId2 = process.env.TELEGRAM_CHAT_ID_2;
     const originalFetch = globalThis.fetch;
     process.env.TELEGRAM_BOT_TOKEN = '123456:TEST_BOT_TOKEN';
     process.env.TELEGRAM_CHAT_ID = '99887766';
@@ -834,6 +838,86 @@ describe('PetDrop Express API Security & Endpoints', () => {
       else process.env.TELEGRAM_BOT_TOKEN = prevToken;
       if (prevChatId === undefined) delete process.env.TELEGRAM_CHAT_ID;
       else process.env.TELEGRAM_CHAT_ID = prevChatId;
+      if (prevChatId2 === undefined) delete process.env.TELEGRAM_CHAT_ID_2;
+      else process.env.TELEGRAM_CHAT_ID_2 = prevChatId2;
+    }
+  });
+
+  it('dispatches order alerts to two Telegram chat IDs simultaneously via environment variables and settings', async () => {
+    // 1. Verify resolveTelegramChatIds handles comma-separated, distinct env vars, and deduplication
+    expect(
+      resolveTelegramChatIds('10001, 20002', '30003'),
+    ).toEqual(expect.arrayContaining(['10001', '20002', '30003']));
+
+    const prevToken = process.env.TELEGRAM_BOT_TOKEN;
+    const prevChatId = process.env.TELEGRAM_CHAT_ID;
+    const prevChatId2 = process.env.TELEGRAM_CHAT_ID_2;
+    const originalFetch = globalThis.fetch;
+
+    process.env.TELEGRAM_BOT_TOKEN = '789012:TEST_BOT_TOKEN';
+    process.env.TELEGRAM_CHAT_ID = '111222333';
+    process.env.TELEGRAM_CHAT_ID_2 = '444555666';
+
+    const recordedCalls: { url: string; body: { chat_id?: string; text?: string } }[] = [];
+    const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
+      recordedCalls.push({
+        url,
+        body: init?.body ? JSON.parse(init.body as string) : null,
+      });
+      return new Response(JSON.stringify({ ok: true }), { status: 200 });
+    });
+    globalThis.fetch = fetchMock as unknown as typeof fetch;
+
+    try {
+      const result = await dispatchOrderNotifications({
+        authenticatedEmail: 'buyer2@example.com',
+        isAdmin: false,
+        subject: 'PetDrop Order Confirmation PD-999888',
+        eventType: 'order_created',
+        defaultAdminEmail: 'naeemkk10000@gmail.com',
+        order: {
+          order_number: 'PD-999888',
+          customer_name: 'Rashid',
+          customer_email: 'buyer2@example.com',
+          customer_phone: '+971550000000',
+          delivery_method: 'express',
+          payment_method: 'card_gateway',
+          total: 450.0,
+          currency: 'AED',
+        },
+      });
+
+      expect(result.telegram_mode).toBe('telegram_bot');
+      expect(result.telegram_sent).toBe(true);
+      expect(result.telegram_sent_count).toBe(2);
+      expect(result.telegram_total_recipients).toBe(2);
+      expect(result.telegram_chat_ids).toEqual(expect.arrayContaining(['111222333', '444555666']));
+
+      // Verify two HTTP calls were made to Telegram Bot API with the respective chat_ids
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+      const chatIdsSent = recordedCalls.map((c) => c.body?.chat_id);
+      expect(chatIdsSent).toContain('111222333');
+      expect(chatIdsSent).toContain('444555666');
+
+      // Also verify comma-separated format in TELEGRAM_CHAT_ID
+      process.env.TELEGRAM_CHAT_ID = '777111, 888222';
+      delete process.env.TELEGRAM_CHAT_ID_2;
+      recordedCalls.length = 0;
+      fetchMock.mockClear();
+
+      const commaResult = await sendTelegramOrderMessage('Test order alert');
+      expect(commaResult.sent).toBe(true);
+      expect(commaResult.sent_count).toBe(2);
+      expect(commaResult.chat_ids).toEqual(expect.arrayContaining(['777111', '888222']));
+      expect(fetchMock).toHaveBeenCalledTimes(2);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (prevToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+      else process.env.TELEGRAM_BOT_TOKEN = prevToken;
+      if (prevChatId === undefined) delete process.env.TELEGRAM_CHAT_ID;
+      else process.env.TELEGRAM_CHAT_ID = prevChatId;
+      if (prevChatId2 === undefined) delete process.env.TELEGRAM_CHAT_ID_2;
+      else process.env.TELEGRAM_CHAT_ID_2 = prevChatId2;
     }
   });
 
@@ -1907,4 +1991,114 @@ describe('Checkout Phone & Address Verification + Reverse Geocode Security', () 
     );
     expect(onRefreshOrders).toHaveBeenCalledTimes(1);
   });
+
+  it('renders inventory analytics charts, KPIs, filters, custom adjustment modal, and bulk low-stock restock in AdminInventoryPanel', async () => {
+    const onAdjustStock = vi.fn().mockResolvedValue(undefined);
+    const onBulkRestock = vi.fn().mockResolvedValue(undefined);
+    const onRefreshAll = vi.fn().mockResolvedValue(undefined);
+    const onNotify = vi.fn();
+
+    const sampleProducts = [
+      { ...SEED_PRODUCTS[0], id: 'inv-prod-1', name: 'Salmon Dog Food', sku: 'PD-LOW-1', price: 100, stock: 5 },
+      { ...SEED_PRODUCTS[1], id: 'inv-prod-2', name: 'Cat Treats', sku: 'PD-OUT-2', price: 40, stock: 0 },
+      { ...SEED_PRODUCTS[2], id: 'inv-prod-3', name: 'Joint Support', sku: 'PD-OK-3', price: 150, stock: 40 },
+    ];
+
+    render(
+      <AdminInventoryPanel
+        products={sampleProducts}
+        categories={SEED_CATEGORIES}
+        inventory={[
+          {
+            id: 'inv-prod-1',
+            product_id: 'inv-prod-1',
+            sku: 'PD-LOW-1',
+            quantity_on_hand: 5,
+            reserved_quantity: 1,
+            reorder_threshold: 10,
+            supplier_name: 'Al Quoz Pet Supply',
+          },
+        ]}
+        movements={[
+          {
+            id: 'mov_1',
+            product_id: 'inv-prod-3',
+            sku: 'PD-OK-3',
+            delta: 20,
+            reason: 'restock',
+            actor_uid: 'admin_1',
+            note: 'Dubai warehouse restock',
+            created_at: '2026-12-05T10:00:00.000Z',
+          },
+        ]}
+        actorUid="admin_1"
+        formatPrice={(v) => `AED ${v.toFixed(2)}`}
+        onRefreshAll={onRefreshAll}
+        onNotify={onNotify}
+        onAdjustStock={onAdjustStock}
+        onBulkRestock={onBulkRestock}
+      />,
+    );
+
+    // 1. KPI summary & chart sections render
+    const panel = screen.getByTestId('admin-inventory-panel');
+    expect(within(panel).getByText('45')).toBeInTheDocument();
+    expect(within(panel).getByText('AED 6500.00')).toBeInTheDocument();
+    expect(within(panel).getByText('2 SKUs')).toBeInTheDocument();
+    expect(screen.getByTestId('inventory-category-chart')).toBeInTheDocument();
+    expect(screen.getByTestId('inventory-health-chart')).toBeInTheDocument();
+    expect(screen.getByTestId('inventory-coverage-chart')).toBeInTheDocument();
+    expect(screen.getByTestId('inventory-movements-chart')).toBeInTheDocument();
+
+    // 2. Toggle category chart view & filter by Out of Stock
+    fireEvent.click(screen.getByRole('button', { name: 'Value (AED)' }));
+    fireEvent.click(screen.getByRole('button', { name: /Out of Stock \(1\)/i }));
+    const stockTable = screen.getByTestId('inventory-stock-table');
+    expect(within(stockTable).getByText('PD-OUT-2')).toBeInTheDocument();
+    expect(within(stockTable).queryByText('PD-OK-3')).not.toBeInTheDocument();
+
+    // Reset filter to All SKUs
+    fireEvent.click(screen.getByRole('button', { name: /All SKUs \(3\)/i }));
+
+    // 3. Open custom Adjust Stock modal and change threshold + supplier
+    const adjustButtons = screen.getAllByRole('button', { name: /^Adjust$/i });
+    fireEvent.click(adjustButtons[0]);
+    const adjustDialog = screen.getByRole('dialog');
+    fireEvent.change(within(adjustDialog).getByLabelText(/Quantity \(Units\)/i), {
+      target: { value: '12' },
+    });
+    fireEvent.change(within(adjustDialog).getByLabelText(/Low-Stock Alert Threshold/i), {
+      target: { value: '15' },
+    });
+    fireEvent.change(within(adjustDialog).getByLabelText(/Supplier Name/i), {
+      target: { value: 'Emirates Vet Imports' },
+    });
+    await act(async () => {
+      fireEvent.click(within(adjustDialog).getByRole('button', { name: /Save Stock Update/i }));
+    });
+    expect(onAdjustStock).toHaveBeenCalledWith(
+      'inv-prod-2',
+      'PD-OUT-2',
+      12,
+      12,
+      'restock',
+      'admin_1',
+      'Restocked +12 units',
+      { reorderThreshold: 15, reservedQuantity: 0, supplierName: 'Emirates Vet Imports' },
+    );
+
+    // 4. Bulk Restock Low Stock
+    fireEvent.click(screen.getByRole('button', { name: /Restock Low Stock \(2\)/i }));
+    const bulkDialog = screen.getByRole('dialog');
+    fireEvent.change(within(bulkDialog).getByLabelText(/Units to Add per Low-Stock SKU/i), {
+      target: { value: '20' },
+    });
+    await act(async () => {
+      fireEvent.click(within(bulkDialog).getByRole('button', { name: /Apply \+20 Units/i }));
+    });
+    expect(onBulkRestock).toHaveBeenCalledTimes(1);
+    expect(onBulkRestock.mock.calls[0][0]).toHaveLength(2);
+    expect(onBulkRestock.mock.calls[0][0][0].addUnits).toBe(20);
+  });
 });
+

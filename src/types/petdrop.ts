@@ -303,6 +303,8 @@ export interface StoreSettings {
   default_country: string;
   emirates: string[];
   hero_scroll_seconds?: number;
+  telegram_chat_id?: string;
+  telegram_chat_id_2?: string;
 }
 
 export interface AdminMember {

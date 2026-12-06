@@ -255,6 +255,9 @@ export async function dispatchNotificationEmail(payload: {
   subject: string;
   event_type: string;
   order?: NotificationOrderSummary;
+  telegram_chat_id?: string;
+  telegram_chat_id_2?: string;
+  telegram_chat_ids?: string[];
 }) {
   try {
     const headers = await getAuthHeaders();

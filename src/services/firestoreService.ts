@@ -1151,38 +1151,109 @@ export async function adminAdjustStock(
   reason: InventoryMovement['reason'],
   actorUid: string,
   note: string,
+  options?: {
+    reorderThreshold?: number;
+    reservedQuantity?: number;
+    supplierName?: string;
+  },
 ) {
+  const safeStock = Math.max(0, Math.round(Number(newStock) || 0));
+  const safeThreshold = Math.max(0, Math.round(Number(options?.reorderThreshold ?? 10) || 0));
+  const safeReserved = Math.max(0, Math.round(Number(options?.reservedQuantity ?? 0) || 0));
+  const safeSupplier = (options?.supplierName || 'PetDrop UAE Distribution').trim().slice(0, 120) || 'PetDrop UAE Distribution';
+  const safeNote = (note || 'Inventory update').trim().slice(0, 300);
+  const movementId = `mov_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
+
   try {
     const batch = writeBatch(db);
     batch.update(doc(db, 'products', productId), {
-      stock: Math.max(0, newStock),
+      stock: safeStock,
       updated_at: serverTimestamp(),
     });
     batch.set(
       doc(db, 'inventory', productId),
       {
         product_id: productId,
-        sku,
-        quantity_on_hand: Math.max(0, newStock),
-        reserved_quantity: 0,
-        reorder_threshold: 10,
-        supplier_name: 'PetDrop UAE Distribution',
+        sku: sku.slice(0, 64),
+        quantity_on_hand: safeStock,
+        reserved_quantity: safeReserved,
+        reorder_threshold: safeThreshold,
+        supplier_name: safeSupplier,
         updated_at: serverTimestamp(),
       },
       { merge: true },
     );
-    batch.set(doc(db, 'inventory_movements', `mov_${Date.now()}`), {
+    batch.set(doc(db, 'inventory_movements', movementId), {
       product_id: productId,
-      sku,
-      delta,
+      sku: sku.slice(0, 64),
+      delta: Math.round(Number(delta) || 0),
       reason,
       actor_uid: actorUid,
-      note,
+      note: safeNote,
       created_at: serverTimestamp(),
     });
     await batch.commit();
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `inventory/${productId}`);
+  }
+}
+
+export async function adminBulkRestock(
+  updates: Array<{
+    productId: string;
+    sku: string;
+    currentStock: number;
+    addUnits: number;
+    reorderThreshold?: number;
+    reservedQuantity?: number;
+    supplierName?: string;
+  }>,
+  actorUid: string,
+  note = 'Bulk low-stock replenishment',
+) {
+  if (updates.length === 0) return;
+  try {
+    const batch = writeBatch(db);
+    const stamp = Date.now();
+    updates.slice(0, 50).forEach((entry, idx) => {
+      const add = Math.max(1, Math.round(Number(entry.addUnits) || 0));
+      const nextStock = Math.max(0, Math.round(Number(entry.currentStock) || 0) + add);
+      const threshold = Math.max(0, Math.round(Number(entry.reorderThreshold ?? 10) || 0));
+      const reserved = Math.max(0, Math.round(Number(entry.reservedQuantity ?? 0) || 0));
+      const supplier =
+        (entry.supplierName || 'PetDrop UAE Distribution').trim().slice(0, 120) ||
+        'PetDrop UAE Distribution';
+
+      batch.update(doc(db, 'products', entry.productId), {
+        stock: nextStock,
+        updated_at: serverTimestamp(),
+      });
+      batch.set(
+        doc(db, 'inventory', entry.productId),
+        {
+          product_id: entry.productId,
+          sku: entry.sku.slice(0, 64),
+          quantity_on_hand: nextStock,
+          reserved_quantity: reserved,
+          reorder_threshold: threshold,
+          supplier_name: supplier,
+          updated_at: serverTimestamp(),
+        },
+        { merge: true },
+      );
+      batch.set(doc(db, 'inventory_movements', `mov_${stamp}_${idx}_${entry.productId.slice(0, 12)}`), {
+        product_id: entry.productId,
+        sku: entry.sku.slice(0, 64),
+        delta: add,
+        reason: 'restock',
+        actor_uid: actorUid,
+        note: note.slice(0, 300),
+        created_at: serverTimestamp(),
+      });
+    });
+    await batch.commit();
+  } catch (err) {
+    handleFirestoreError(err, OperationType.WRITE, 'inventory/bulk_restock');
   }
 }
 

@@ -377,6 +377,8 @@ export function CheckoutPage() {
           requires_prescription: serverQuote.requires_prescription,
           prescription_id: rxUploadedId || undefined,
         },
+        telegram_chat_id: settings.telegram_chat_id || undefined,
+        telegram_chat_id_2: settings.telegram_chat_id_2 || undefined,
       });
 
       clearCart();

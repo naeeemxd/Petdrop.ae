@@ -1244,7 +1244,15 @@ export function createApp() {
           message: 'Please verify your email before dispatching order notifications.',
         });
       }
-      const { recipient_email, subject, event_type, order } = req.body || {};
+      const {
+        recipient_email,
+        subject,
+        event_type,
+        order,
+        telegram_chat_id,
+        telegram_chat_id_2,
+        telegram_chat_ids,
+      } = req.body || {};
       const result = await dispatchOrderNotifications({
         authenticatedEmail: req.authUser.email,
         isAdmin: req.authUser.isAdmin,
@@ -1257,6 +1265,14 @@ export function createApp() {
             ? (order as OrderNotificationPayload)
             : undefined,
         defaultAdminEmail: BOOTSTRAP_ADMIN_EMAIL,
+        telegramChatIds:
+          Array.isArray(telegram_chat_ids) || typeof telegram_chat_ids === 'string'
+            ? telegram_chat_ids
+            : typeof telegram_chat_id === 'string'
+              ? telegram_chat_id
+              : undefined,
+        telegramChatId2:
+          typeof telegram_chat_id_2 === 'string' ? telegram_chat_id_2 : undefined,
       });
       return res.json(result);
     },

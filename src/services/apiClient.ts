@@ -22,6 +22,7 @@ async function safeParseJson(res: Response): Promise<Record<string, unknown> | n
     return JSON.parse(text) as Record<string, unknown>;
   } catch {
     return {
+      __nonJson: true,
       error: `http_${res.status}`,
       message:
         res.status === 413
@@ -49,7 +50,7 @@ async function fetchJsonWithAuth<T>(
   }
 
   const data = await safeParseJson(res);
-  if (!res.ok) {
+  if (!res.ok || data?.__nonJson === true) {
     const msg =
       (typeof data?.message === 'string' && data.message) ||
       (typeof data?.error === 'string' && data.error) ||
@@ -69,6 +70,7 @@ export interface CheckoutValidationRequest {
   free_shipping_threshold?: number;
   standard_shipping_fee?: number;
   express_shipping_fee?: number;
+  same_day_shipping_fee?: number;
   prescription_id?: string;
 }
 
@@ -111,22 +113,84 @@ export async function validateCheckoutOnServer(
   );
 }
 
+export interface PaymentGatewayConfigStatus {
+  provider: string;
+  sandbox_mode: boolean;
+  environment?: 'live' | 'sandbox';
+  ngenius_configured: boolean;
+  has_api_key: boolean;
+  has_outlet_ref: boolean;
+  api_base: string;
+  action: string;
+  currency_override?: string | null;
+  api_key_format_warning?: string | null;
+  outlet_ref_format_warning?: string | null;
+  unused_env_vars?: string[];
+}
+
+export async function fetchPaymentGatewayConfig(): Promise<PaymentGatewayConfigStatus> {
+  return fetchJsonWithAuth<PaymentGatewayConfigStatus>(
+    '/api/v1/payments/config/',
+    { method: 'GET' },
+    'Failed to load payment gateway status.',
+  );
+}
+
+export interface NGeniusConnectionTestResult {
+  connected: boolean;
+  api_base: string;
+  sandbox_mode: boolean;
+  realm_name: string;
+  outlet_verified?: boolean;
+  detected_currency?: string;
+  api_key_format_warning?: string | null;
+  outlet_ref_format_warning?: string | null;
+  error?: string;
+}
+
+export async function testNGeniusGatewayConnection(): Promise<NGeniusConnectionTestResult> {
+  return fetchJsonWithAuth<NGeniusConnectionTestResult>(
+    '/api/v1/payments/test-connection/',
+    { method: 'POST', body: JSON.stringify({}) },
+    'Failed to test N-Genius Sandbox connection.',
+  );
+}
+
+export interface CreatePaymentIntentResponse {
+  intent_id: string;
+  order_id: string;
+  provider: string;
+  amount: number;
+  currency: string;
+  gateway_currency?: string;
+  gateway_amount?: number;
+  status: string;
+  sandbox_mode: boolean;
+  ngenius_configured?: boolean;
+  gateway_reference?: string;
+  payment_url?: string;
+  gateway_state?: string;
+}
+
 export async function createPaymentIntentOnServer(payload: {
   order_id: string;
   amount: number;
   currency: string;
-  provider: 'cod' | 'uae_gateway_sandbox';
+  provider: 'cod' | 'network_international' | 'uae_gateway_sandbox';
   idempotency_key: string;
-}) {
-  return fetchJsonWithAuth<{
-    intent_id: string;
-    order_id: string;
-    provider: string;
-    amount: number;
-    currency: string;
-    status: string;
-    sandbox_mode: boolean;
-  }>(
+  customer_email?: string;
+  redirect_url?: string;
+  cancel_url?: string;
+  force_simulation?: boolean;
+  billing_address?: {
+    firstName?: string;
+    lastName?: string;
+    address1?: string;
+    city?: string;
+    countryCode?: string;
+  };
+}): Promise<CreatePaymentIntentResponse> {
+  const data = await fetchJsonWithAuth<CreatePaymentIntentResponse>(
     '/api/v1/payments/create/',
     {
       method: 'POST',
@@ -134,19 +198,68 @@ export async function createPaymentIntentOnServer(payload: {
     },
     'Failed to create payment intent.',
   );
+  if (typeof data?.intent_id !== 'string' || !data.intent_id.trim()) {
+    throw new Error('Payment server returned an invalid payment intent. Please refresh and try again.');
+  }
+  return data;
 }
 
-export async function uploadPrescriptionToPrivateStorage(payload: {
+export interface VerifyPaymentResponse {
+  verified: boolean;
+  intent_id: string;
+  order_id?: string;
+  status: string;
+  provider: string;
+  sandbox_mode?: boolean;
+  ngenius_configured?: boolean;
+  gateway_reference?: string;
+  gateway_state?: string;
+  card_scheme?: string;
+  card_pan?: string;
+  result_message?: string;
+  note?: string;
+}
+
+export async function verifyPaymentOnServer(payload: {
+  intent_id?: string;
+  gateway_reference?: string;
+  simulated_outcome?: 'approve' | 'decline';
+}): Promise<VerifyPaymentResponse> {
+  return fetchJsonWithAuth<VerifyPaymentResponse>(
+    '/api/v1/payments/verify/',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    'Failed to verify payment status.',
+  );
+}
+
+export interface PrescriptionUploadPayload {
   file_name: string;
   file_mime: string;
   content_base64: string;
-}) {
+  pet_name?: string;
+  pet_species?: string;
+  clinic_name?: string;
+  product_name?: string;
+  order_number?: string;
+  customer_name?: string;
+  customer_email?: string;
+  customer_phone?: string;
+  telegram_chat_id?: string;
+  telegram_chat_id_2?: string;
+}
+
+export async function uploadPrescriptionToPrivateStorage(payload: PrescriptionUploadPayload) {
   return fetchJsonWithAuth<{
     id: string;
     file_name: string;
     file_mime: string;
     file_size_bytes: number;
     private_storage_ref: string;
+    telegram_sent?: boolean;
+    telegram_chat_ids?: string[];
   }>(
     '/api/v1/prescriptions/upload/',
     {
@@ -155,6 +268,42 @@ export async function uploadPrescriptionToPrivateStorage(payload: {
     },
     'Prescription upload failed.',
   );
+}
+
+export async function dispatchPrescriptionNotification(payload: {
+  prescription_id: string;
+  pet_name?: string;
+  pet_species?: string;
+  clinic_name?: string;
+  product_name?: string;
+  order_number?: string;
+  file_name?: string;
+  file_mime?: string;
+  file_size_bytes?: number;
+  customer_name?: string;
+  customer_email?: string;
+  customer_phone?: string;
+  telegram_chat_id?: string;
+  telegram_chat_id_2?: string;
+  telegram_chat_ids?: string | string[];
+}) {
+  return fetchJsonWithAuth<{
+    mode: string;
+    sent: boolean;
+    sent_count: number;
+    total_recipients: number;
+    chat_ids: string[];
+  }>(
+    '/api/v1/notifications/prescription/',
+    {
+      method: 'POST',
+      body: JSON.stringify(payload),
+    },
+    'Prescription notification failed.',
+  ).catch((err) => {
+    console.warn('Prescription notification dispatch warning:', err);
+    return null;
+  });
 }
 
 export async function getPrescriptionSignedUrl(rxId: string): Promise<string> {
@@ -222,6 +371,9 @@ export interface NotificationOrderSummary {
   delivery_method: string;
   payment_method: string;
   payment_status: string;
+  gateway_reference?: string;
+  card_scheme?: string;
+  card_pan?: string;
   shipping_address: {
     emirate?: string;
     city?: string;
@@ -230,6 +382,8 @@ export interface NotificationOrderSummary {
     building?: string;
     apartment?: string;
     delivery_instructions?: string;
+    lat?: number;
+    lng?: number;
   };
   items: {
     name: string;
@@ -363,22 +517,69 @@ export interface MaxExTrackingResult {
   fetchedAt: string;
 }
 
-export async function trackMaxExDelivery(
-  trackingNumber: string,
-): Promise<MaxExTrackingResult> {
-  const cleaned = trackingNumber.trim();
-  const res = await fetch('/api/v1/tracking/maxex/', {
+export interface OrderTrackingResult {
+  found: boolean;
+  status: 'waiting_for_dispatch' | 'dispatched' | 'cancelled' | 'invalid';
+  orderNumber: string;
+  orderStatus?: string;
+  courier?: string;
+  courierUrl?: string;
+  message?: string;
+  steps: MaxExTrackingStep[];
+  summary?: MaxExTrackingSummary;
+  history: MaxExTrackingHistoryEntry[];
+  fetchedAt: string;
+}
+
+export async function trackOrderByOrderId(orderId: string): Promise<OrderTrackingResult> {
+  const cleaned = orderId.trim();
+  const headers = await getAuthHeaders(false);
+  const res = await fetch('/api/v1/tracking/order/', {
     method: 'POST',
-    headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ tracking_number: cleaned }),
+    headers,
+    body: JSON.stringify({ order_id: cleaned }),
   });
   const data = await safeParseJson(res);
+  if (
+    res.status === 404 &&
+    data &&
+    (data.error === 'incorrect_order_id' || data.status === 'invalid')
+  ) {
+    return {
+      found: false,
+      status: 'invalid',
+      orderNumber: typeof data.orderNumber === 'string' ? data.orderNumber : cleaned,
+      message:
+        typeof data.message === 'string'
+          ? data.message
+          : 'Incorrect Order ID. Please check your PetDrop Order ID and try again.',
+      steps: [],
+      history: [],
+      fetchedAt:
+        typeof data.fetchedAt === 'string' ? data.fetchedAt : new Date().toISOString(),
+    };
+  }
   if (!res.ok) {
     const msg =
       (typeof data?.message === 'string' && data.message) ||
       (typeof data?.error === 'string' && data.error) ||
-      `Could not look up Max Express tracking (HTTP ${res.status}).`;
+      `Could not look up Order ID tracking (HTTP ${res.status}).`;
     throw new Error(msg);
   }
-  return data as unknown as MaxExTrackingResult;
+  return data as unknown as OrderTrackingResult;
+}
+
+export async function trackMaxExDelivery(
+  trackingNumber: string,
+): Promise<MaxExTrackingResult> {
+  const cleaned = trackingNumber.trim();
+  return fetchJsonWithAuth<MaxExTrackingResult>(
+    '/api/v1/tracking/maxex/',
+    {
+      method: 'POST',
+      body: JSON.stringify({ tracking_number: cleaned }),
+    },
+    'Could not look up Max Express tracking.',
+    true,
+  );
 }

@@ -20,11 +20,24 @@ import {
 import {
   dispatchOrderNotifications,
   type OrderNotificationPayload,
+  sendTelegramPrescriptionAlert,
+  type PrescriptionNotificationPayload,
 } from './src/server/orderNotifications.ts';
 import {
+  isValidOrderId,
   isValidTrackingNumber,
   lookupMaxExTracking,
+  normalizeOrderId,
 } from './src/server/maxexTracking.ts';
+import {
+  createNGeniusSandboxOrder,
+  fetchNGeniusSession,
+  fromMinorUnits,
+  getNGeniusConfig,
+  getNGeniusSandboxOrderStatus,
+  isValidNGeniusOrderRef,
+  mapNGeniusStateToPetDropStatus,
+} from './src/server/ngeniusGateway.ts';
 
 dotenv.config();
 
@@ -79,6 +92,33 @@ const EXT_TO_CONTENT_TYPE: Record<string, string> = {
 
 function getFirestoreRestBase(): string {
   return `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/${firebaseConfig.firestoreDatabaseId}/documents`;
+}
+
+async function getStoreTelegramChatIds(): Promise<{ primary?: string; secondary?: string }> {
+  try {
+    const res = await fetch(`${getFirestoreRestBase()}/settings/store`);
+    if (!res.ok) return {};
+    const json = (await res.json()) as {
+      fields?: {
+        telegram_chat_id?: { stringValue?: string };
+        telegram_chat_id_2?: { stringValue?: string };
+      };
+    };
+    return {
+      primary: json.fields?.telegram_chat_id?.stringValue?.trim() || undefined,
+      secondary: json.fields?.telegram_chat_id_2?.stringValue?.trim() || undefined,
+    };
+  } catch {
+    return {};
+  }
+}
+
+const sentRxTelegramAlerts = new Set<string>();
+function shouldSendRxTelegramAlert(rxId: string): boolean {
+  if (sentRxTelegramAlerts.has(rxId)) return false;
+  sentRxTelegramAlerts.add(rxId);
+  setTimeout(() => sentRxTelegramAlerts.delete(rxId), 5 * 60_000);
+  return true;
 }
 
 async function checkStaffAdminViaFirestore(uid: string, idToken: string): Promise<boolean> {
@@ -301,6 +341,14 @@ const paymentIntents = new Map<
     amount: number;
     currency: string;
     status: string;
+    sandbox_mode?: boolean;
+    ngenius_configured?: boolean;
+    gateway_reference?: string;
+    payment_url?: string;
+    gateway_state?: string;
+    card_scheme?: string;
+    card_pan?: string;
+    result_message?: string;
     created_at: string;
   }
 >();
@@ -465,6 +513,27 @@ async function fetchProductFromFirestore(
     const f = json.fields;
     if (!f) return null;
 
+    const readSpecMap = (val?: FirestoreValue): Record<string, string> => {
+      const fields = val?.mapValue?.fields;
+      if (!fields) return {};
+      const out: Record<string, string> = {};
+      for (const [k, fv] of Object.entries(fields)) {
+        const text =
+          fv.stringValue ??
+          (fv.doubleValue !== undefined
+            ? String(fv.doubleValue)
+            : fv.integerValue !== undefined
+              ? fv.integerValue
+              : fv.booleanValue !== undefined
+                ? String(fv.booleanValue)
+                : '');
+        if (k.trim() && text.trim()) {
+          out[k.trim()] = text.trim();
+        }
+      }
+      return out;
+    };
+
     const images = (f.images?.arrayValue?.values || [])
       .map((v) => v.stringValue || '')
       .filter(Boolean);
@@ -472,12 +541,18 @@ async function fetchProductFromFirestore(
       .map((v) => {
         const vf = v.mapValue?.fields;
         if (!vf) return null;
+        const variantImage = vf.image?.stringValue?.trim();
+        const variantIngredients = vf.ingredients?.stringValue?.trim();
+        const variantSpecs = readSpecMap(vf.specifications);
         return {
           id: vf.id?.stringValue || '',
           label: vf.label?.stringValue || '',
           sku: vf.sku?.stringValue || '',
           price: readFirestoreNumber(vf.price),
           stock: readFirestoreNumber(vf.stock),
+          ...(variantImage ? { image: variantImage } : {}),
+          ...(variantIngredients ? { ingredients: variantIngredients } : {}),
+          ...(Object.keys(variantSpecs).length > 0 ? { specifications: variantSpecs } : {}),
         };
       })
       .filter((v): v is NonNullable<typeof v> => Boolean(v && v.id));
@@ -503,7 +578,7 @@ async function fetchProductFromFirestore(
       price: readFirestoreNumber(f.price),
       variants,
       stock: readFirestoreNumber(f.stock),
-      specifications: {},
+      specifications: readSpecMap(f.specifications),
       ingredients: f.ingredients?.stringValue || '',
       prescription_required: Boolean(f.prescription_required?.booleanValue),
       featured: Boolean(f.featured?.booleanValue),
@@ -550,7 +625,7 @@ async function resolveCanonicalItem(
     variant_label: variantLabel,
     sku,
     name: product.name,
-    image: product.images[0] || '',
+    image: variant?.image || product.images[0] || '',
     unit_price: unitPrice,
     quantity,
     line_total: roundCurrency(unitPrice * quantity),
@@ -702,6 +777,7 @@ export function createApp() {
         free_shipping_threshold = DEFAULT_STORE_SETTINGS.free_shipping_threshold,
         standard_shipping_fee = DEFAULT_STORE_SETTINGS.standard_shipping_fee,
         express_shipping_fee = DEFAULT_STORE_SETTINGS.express_shipping_fee,
+        same_day_shipping_fee = DEFAULT_STORE_SETTINGS.same_day_shipping_fee ?? 45,
         prescription_id,
       } = req.body || {};
 
@@ -795,21 +871,44 @@ export function createApp() {
         appliedCoupon = coupon.code;
       }
 
+      const parseNonNegativeSetting = (val: unknown, fallback: number) => {
+        if (val === undefined || val === null || val === '') return fallback;
+        const parsed = Number(val);
+        return Number.isFinite(parsed) && parsed >= 0 ? parsed : fallback;
+      };
+
+      const safeThreshold = parseNonNegativeSetting(
+        free_shipping_threshold,
+        DEFAULT_STORE_SETTINGS.free_shipping_threshold,
+      );
+      const safeStandardFee = parseNonNegativeSetting(
+        standard_shipping_fee,
+        DEFAULT_STORE_SETTINGS.standard_shipping_fee,
+      );
+      const safeExpressFee = parseNonNegativeSetting(
+        express_shipping_fee,
+        DEFAULT_STORE_SETTINGS.express_shipping_fee,
+      );
+      const safeSameDayFee = parseNonNegativeSetting(
+        same_day_shipping_fee,
+        DEFAULT_STORE_SETTINGS.same_day_shipping_fee ?? 45,
+      );
+
       const discountedSubtotal = Math.max(0, roundCurrency(subtotal - discount));
       let shippingFee = 0;
       if (delivery_method === 'express') {
-        shippingFee = Number(express_shipping_fee) || 35;
+        shippingFee = safeExpressFee;
       } else if (delivery_method === 'same_day') {
-        shippingFee = 45;
+        shippingFee = safeSameDayFee;
       } else {
-        shippingFee =
-          discountedSubtotal >= (Number(free_shipping_threshold) || 150)
-            ? 0
-            : Number(standard_shipping_fee) || 18;
+        shippingFee = discountedSubtotal >= safeThreshold ? 0 : safeStandardFee;
       }
       shippingFee = roundCurrency(shippingFee);
 
-      const safeVatRate = Math.max(0, Math.min(30, Number(vat_rate_percent) || 5));
+      const safeVatRate = Math.max(
+        0,
+        Math.min(30, parseNonNegativeSetting(vat_rate_percent, DEFAULT_STORE_SETTINGS.vat_rate_percent)),
+      );
       const taxableBase = roundCurrency(discountedSubtotal + shippingFee);
       const tax = roundCurrency((taxableBase * safeVatRate) / 100);
       const total = roundCurrency(taxableBase + tax);
@@ -849,14 +948,145 @@ export function createApp() {
     },
   );
 
-  // Payment Intent & Idempotency Layer
+  function resolveSafeReturnUrl(
+    candidate: unknown,
+    req: Request,
+    fallbackPath: string,
+  ): string {
+    const reqOrigin = `${req.protocol}://${req.get('host') || 'localhost:3000'}`;
+    const allowedOrigins = new Set([...getAllowedOrigins(), reqOrigin]);
+    if (typeof candidate === 'string' && candidate.trim()) {
+      try {
+        const parsed = new URL(candidate.trim());
+        if (
+          (parsed.protocol === 'http:' || parsed.protocol === 'https:') &&
+          allowedOrigins.has(parsed.origin)
+        ) {
+          return parsed.toString();
+        }
+      } catch {
+        // Ignore invalid URL and use fallback
+      }
+    }
+    return new URL(fallbackPath, reqOrigin).toString();
+  }
+
+  // Payment Gateway Configuration Status (never exposes secret keys)
+  app.get(
+    '/api/v1/payments/config/',
+    rateLimit(30, 60_000),
+    verifyFirebaseAuth,
+    (_req: AuthenticatedRequest, res) => {
+      const ngeniusCfg = getNGeniusConfig();
+      return res.json({
+        provider: 'network_international',
+        sandbox_mode: ngeniusCfg.sandboxMode,
+        ngenius_configured: ngeniusCfg.isConfigured,
+        has_api_key: ngeniusCfg.hasApiKey,
+        has_outlet_ref: ngeniusCfg.hasOutletRef,
+        api_base: ngeniusCfg.apiBase,
+        action: ngeniusCfg.action,
+        environment: ngeniusCfg.sandboxMode ? 'sandbox' : 'live',
+        currency_override: ngeniusCfg.currencyOverride || null,
+        api_key_format_warning: ngeniusCfg.apiKeyFormatWarning || null,
+        outlet_ref_format_warning: ngeniusCfg.outletRefFormatWarning || null,
+        unused_env_vars: ngeniusCfg.unusedEnvVars || [],
+      });
+    },
+  );
+
+  // Admin-only N-Genius Connection Test (verifies live identity token; only probes order on Sandbox)
+  app.post(
+    '/api/v1/payments/test-connection/',
+    rateLimit(15, 60_000),
+    verifyFirebaseAuth,
+    async (req: AuthenticatedRequest, res) => {
+      if (!req.authUser?.isAdmin) {
+        return res.status(403).json({
+          error: 'forbidden',
+          message: 'Admin privileges required to test payment gateway connectivity.',
+        });
+      }
+      const ngeniusCfg = getNGeniusConfig();
+      if (!ngeniusCfg.isConfigured) {
+        return res.json({
+          connected: false,
+          api_base: ngeniusCfg.apiBase,
+          sandbox_mode: ngeniusCfg.sandboxMode,
+          realm_name: ngeniusCfg.realmName,
+          api_key_format_warning: ngeniusCfg.apiKeyFormatWarning || null,
+          outlet_ref_format_warning: ngeniusCfg.outletRefFormatWarning || null,
+          error:
+            ngeniusCfg.apiKeyFormatWarning ||
+            ngeniusCfg.outletRefFormatWarning ||
+            'NGENIUS_API_KEY and NGENIUS_OUTLET_REF must both be set in AI Studio Secrets.',
+        });
+      }
+      try {
+        const session = await fetchNGeniusSession(ngeniusCfg);
+        let detectedCurrency: string | undefined;
+        let outletVerified = false;
+
+        if (session.apiBase.includes('.sandbox.')) {
+          const probeOrder = await createNGeniusSandboxOrder(
+            {
+              orderNumber: `PROBE-${Date.now().toString().slice(-6)}`,
+              amount: 10,
+              currency: 'AED',
+              redirectUrl: resolveSafeReturnUrl(undefined, req, '/admin'),
+            },
+            { ...ngeniusCfg, apiBase: session.apiBase },
+          );
+          detectedCurrency = probeOrder.currency;
+          outletVerified = true;
+        }
+
+        return res.json({
+          connected: true,
+          api_base: session.apiBase,
+          sandbox_mode: session.apiBase.includes('.sandbox.'),
+          realm_name: session.realmUsed || ngeniusCfg.realmName,
+          outlet_verified: outletVerified,
+          ...(detectedCurrency ? { detected_currency: detectedCurrency } : {}),
+          api_key_format_warning: ngeniusCfg.apiKeyFormatWarning || null,
+          outlet_ref_format_warning: ngeniusCfg.outletRefFormatWarning || null,
+        });
+      } catch (err) {
+        return res.json({
+          connected: false,
+          api_base: ngeniusCfg.apiBase,
+          sandbox_mode: ngeniusCfg.sandboxMode,
+          realm_name: ngeniusCfg.realmName,
+          outlet_verified: false,
+          api_key_format_warning: ngeniusCfg.apiKeyFormatWarning || null,
+          outlet_ref_format_warning: ngeniusCfg.outletRefFormatWarning || null,
+          error:
+            err instanceof Error
+              ? err.message
+              : 'N-Genius identity token verification failed.',
+        });
+      }
+    },
+  );
+
+  // Payment Intent & Idempotency Layer (COD + Network International N-Genius Sandbox)
   app.post(
     '/api/v1/payments/create/',
     rateLimit(25, 60_000),
     verifyFirebaseAuth,
-    (req: AuthenticatedRequest, res) => {
-      const { order_id, amount, currency = 'AED', provider = 'cod', idempotency_key } =
-        req.body || {};
+    async (req: AuthenticatedRequest, res) => {
+      const {
+        order_id,
+        amount,
+        currency = 'AED',
+        provider = 'cod',
+        idempotency_key,
+        customer_email,
+        redirect_url,
+        cancel_url,
+        billing_address,
+      } = req.body || {};
+
       if (!order_id || !idempotency_key || typeof amount !== 'number' || amount < 0) {
         return res.status(400).json({
           error: 'invalid_payment_request',
@@ -870,26 +1100,144 @@ export function createApp() {
         return res.status(existing.status).json(existing.payload);
       }
 
-      const configuredProvider = process.env.PAYMENT_GATEWAY_PROVIDER || 'uae_gateway_sandbox';
-      const hasLiveCredentials = Boolean(
-        process.env.PAYMENT_GATEWAY_SECRET_KEY &&
-          !process.env.PAYMENT_GATEWAY_SECRET_KEY.includes('YOUR_'),
-      );
-
+      const cleanOrderId = String(order_id).trim().slice(0, 64);
+      const cleanCurrency = String(currency || 'AED').trim().toUpperCase().slice(0, 8);
+      const cleanAmount = roundCurrency(amount);
       const intent_id = `pi_petdrop_${crypto.randomBytes(10).toString('hex')}`;
+
+      if (provider === 'cod') {
+        const intentRecord = {
+          intent_id,
+          order_id: cleanOrderId,
+          user_id: req.authUser!.uid,
+          provider: 'cod',
+          amount: cleanAmount,
+          currency: cleanCurrency,
+          status: 'Pending',
+          sandbox_mode: false,
+          ngenius_configured: false,
+          created_at: new Date().toISOString(),
+        };
+        paymentIntents.set(intent_id, intentRecord);
+        idempotencyRegistry.set(cacheKey, {
+          status: 201,
+          payload: intentRecord,
+          createdAt: Date.now(),
+        });
+        return res.status(201).json(intentRecord);
+      }
+
+      const ngeniusCfg = getNGeniusConfig();
+      const configuredProvider = 'network_international';
+
+      const forceSimulation = Boolean(req.body?.force_simulation);
+
+      if (ngeniusCfg.isConfigured && !forceSimulation) {
+        try {
+          const rawSafeRedirectUrl = resolveSafeReturnUrl(
+            redirect_url,
+            req,
+            `/checkout?payment_return=ngenius&order_number=${encodeURIComponent(cleanOrderId)}&intent_id=${encodeURIComponent(intent_id)}`,
+          );
+          const safeRedirectUrlObj = new URL(rawSafeRedirectUrl);
+          if (!safeRedirectUrlObj.searchParams.has('intent_id')) {
+            safeRedirectUrlObj.searchParams.set('intent_id', intent_id);
+          }
+          const safeRedirectUrl = safeRedirectUrlObj.toString();
+          const safeCancelUrl = resolveSafeReturnUrl(
+            cancel_url,
+            req,
+            `/checkout?payment_return=cancelled&order_number=${encodeURIComponent(cleanOrderId)}`,
+          );
+
+          const ngeniusOrder = await createNGeniusSandboxOrder(
+            {
+              orderNumber: cleanOrderId,
+              amount: cleanAmount,
+              currency: cleanCurrency,
+              customerEmail:
+                typeof customer_email === 'string' && customer_email.includes('@')
+                  ? customer_email
+                  : req.authUser!.email,
+              redirectUrl: safeRedirectUrl,
+              cancelUrl: safeCancelUrl,
+              billingAddress:
+                billing_address && typeof billing_address === 'object'
+                  ? (billing_address as {
+                      firstName?: string;
+                      lastName?: string;
+                      address1?: string;
+                      city?: string;
+                      countryCode?: string;
+                    })
+                  : undefined,
+            },
+            ngeniusCfg,
+          );
+
+          const intentRecord = {
+            intent_id,
+            order_id: cleanOrderId,
+            user_id: req.authUser!.uid,
+            provider: 'network_international',
+            amount: cleanAmount,
+            currency: cleanCurrency,
+            gateway_currency: ngeniusOrder.currency,
+            gateway_amount: fromMinorUnits(ngeniusOrder.amountMinor, ngeniusOrder.currency),
+            status: ngeniusOrder.mappedStatus,
+            sandbox_mode: ngeniusCfg.sandboxMode,
+            ngenius_configured: true,
+            gateway_reference: ngeniusOrder.orderReference,
+            payment_url: ngeniusOrder.paymentUrl,
+            gateway_state: ngeniusOrder.state,
+            created_at: new Date().toISOString(),
+          };
+          paymentIntents.set(intent_id, intentRecord);
+          idempotencyRegistry.set(cacheKey, {
+            status: 201,
+            payload: intentRecord,
+            createdAt: Date.now(),
+          });
+          return res.status(201).json(intentRecord);
+        } catch (err) {
+          console.warn(
+            'N-Genius order creation failed:',
+            err instanceof Error ? err.message : 'gateway error',
+          );
+          return res.status(502).json({
+            error: 'ngenius_gateway_error',
+            message:
+              err instanceof Error
+                ? err.message
+                : 'Failed to create N-Genius payment link.',
+            can_fallback_to_simulation: true,
+            can_switch_to_cod: true,
+          });
+        }
+      }
+
+      // Fallback local Test Simulation when NGENIUS_API_KEY / NGENIUS_OUTLET_REF are not yet set
+      const simRef = `ng_sim_${crypto.randomBytes(6).toString('hex')}`;
       const intentRecord = {
         intent_id,
-        order_id: String(order_id),
+        order_id: cleanOrderId,
         user_id: req.authUser!.uid,
-        provider: provider === 'cod' ? 'cod' : configuredProvider,
-        amount: roundCurrency(amount),
-        currency: String(currency),
-        status: provider === 'cod' ? 'Pending' : 'Awaiting Payment',
-        sandbox_mode: provider !== 'cod' && !hasLiveCredentials,
+        provider: configuredProvider,
+        amount: cleanAmount,
+        currency: cleanCurrency,
+        status: 'Awaiting Payment',
+        sandbox_mode: ngeniusCfg.sandboxMode,
+        ngenius_configured: false,
+        gateway_reference: simRef,
+        gateway_state: 'TEST_SIMULATION_READY',
         created_at: new Date().toISOString(),
       };
       paymentIntents.set(intent_id, intentRecord);
-      idempotencyRegistry.set(cacheKey, { status: 201, payload: intentRecord, createdAt: Date.now() });
+      idempotencyRegistry.set(cacheKey, {
+        status: 201,
+        payload: intentRecord,
+        createdAt: Date.now(),
+      });
 
       return res.status(201).json(intentRecord);
     },
@@ -899,51 +1247,171 @@ export function createApp() {
     '/api/v1/payments/verify/',
     rateLimit(30, 60_000),
     verifyFirebaseAuth,
-    (req: AuthenticatedRequest, res) => {
-      const { intent_id } = req.body || {};
-      const intent = paymentIntents.get(String(intent_id || ''));
-      if (!intent || intent.user_id !== req.authUser!.uid) {
+    async (req: AuthenticatedRequest, res) => {
+      const { intent_id, gateway_reference, simulated_outcome } = req.body || {};
+      let intent = intent_id ? paymentIntents.get(String(intent_id)) : undefined;
+
+      if (!intent && typeof gateway_reference === 'string' && gateway_reference.trim()) {
+        const refNeedle = gateway_reference.trim();
+        for (const candidate of paymentIntents.values()) {
+          if (candidate.gateway_reference === refNeedle) {
+            intent = candidate;
+            break;
+          }
+        }
+      }
+
+      if (!intent || (intent.user_id !== req.authUser!.uid && !req.authUser!.isAdmin)) {
         return res.status(404).json({
           error: 'intent_not_found',
           message: 'Payment intent not found for this account.',
         });
       }
+
+      const ngeniusCfg = getNGeniusConfig();
+
+      // Live N-Genius Sandbox status check when credentials are configured
+      if (
+        intent.provider !== 'cod' &&
+        ngeniusCfg.isConfigured &&
+        (typeof gateway_reference === 'string' || intent.gateway_reference)
+      ) {
+        const lookupRef = String(gateway_reference || intent.gateway_reference || '').trim();
+        if (isValidNGeniusOrderRef(lookupRef)) {
+          try {
+            const ngStatus = await getNGeniusSandboxOrderStatus(lookupRef, ngeniusCfg);
+            intent.gateway_reference = ngStatus.orderReference || lookupRef;
+            intent.gateway_state = ngStatus.state;
+            intent.status = ngStatus.mappedStatus;
+            intent.card_scheme = ngStatus.cardScheme;
+            intent.card_pan = ngStatus.cardPan;
+            intent.result_message = ngStatus.resultMessage;
+
+            return res.json({
+              verified: true,
+              intent_id: intent.intent_id,
+              order_id: intent.order_id,
+              status: intent.status,
+              provider: intent.provider,
+              sandbox_mode: ngeniusCfg.sandboxMode,
+              ngenius_configured: true,
+              gateway_reference: intent.gateway_reference,
+              gateway_state: intent.gateway_state,
+              card_scheme: intent.card_scheme,
+              card_pan: intent.card_pan,
+              result_message: intent.result_message,
+              note: `Verified status from N-Genius Online (${ngStatus.state}).`,
+            });
+          } catch (err) {
+            return res.status(502).json({
+              error: 'ngenius_verify_error',
+              message:
+                err instanceof Error ? err.message : 'Unable to verify N-Genius order status.',
+            });
+          }
+        }
+      }
+
+      // Local test simulation when NGENIUS_API_KEY is not yet configured
+      if (
+        intent.provider !== 'cod' &&
+        !ngeniusCfg.isConfigured &&
+        (simulated_outcome === 'approve' || simulated_outcome === 'decline')
+      ) {
+        intent.status = simulated_outcome === 'approve' ? 'Paid' : 'Failed';
+        intent.gateway_state =
+          simulated_outcome === 'approve'
+            ? 'SANDBOX_SIMULATED_PURCHASED'
+            : 'SANDBOX_SIMULATED_DECLINED';
+        intent.result_message =
+          simulated_outcome === 'approve'
+            ? 'Approved in local N-Genius test simulator.'
+            : 'Declined in local N-Genius test simulator.';
+      }
+
       return res.json({
         verified: true,
         intent_id: intent.intent_id,
+        order_id: intent.order_id,
         status: intent.status,
         provider: intent.provider,
+        sandbox_mode: Boolean(intent.sandbox_mode),
+        ngenius_configured: Boolean(intent.ngenius_configured),
+        gateway_reference: intent.gateway_reference,
+        gateway_state: intent.gateway_state,
+        card_scheme: intent.card_scheme,
+        card_pan: intent.card_pan,
+        result_message: intent.result_message,
         note:
           intent.provider === 'cod'
             ? 'Cash on Delivery confirmed.'
-            : 'Sandbox intent verified; live capture requires production gateway credentials.',
+            : intent.ngenius_configured
+              ? `N-Genius Online status: ${intent.gateway_state || intent.status}.`
+              : 'Add Live NGENIUS_API_KEY & NGENIUS_OUTLET_REF on server for real N-Genius Hosted Payment Links.',
       });
     },
   );
 
-  // Verified Payment Webhook Endpoint (HMAC-SHA256 signature verification)
+  // Verified Payment Webhook Endpoint (HMAC-SHA256 + N-Genius Webhook Secret verification)
   app.post('/api/v1/payments/webhook/', rateLimit(60, 60_000), (req, res) => {
-    const signature = String(req.headers['x-petdrop-signature'] || '');
-    if (!signature) {
+    const petdropSig = String(req.headers['x-petdrop-signature'] || '');
+    const ngeniusHeaderSecret = String(req.headers['x-ngenius-webhook-secret'] || '');
+    const configuredNgeniusWebhookSecret = (process.env.PAYMENT_WEBHOOK_SECRET || '').trim();
+
+    let authorized = false;
+
+    if (
+      configuredNgeniusWebhookSecret &&
+      ngeniusHeaderSecret &&
+      ngeniusHeaderSecret.length === configuredNgeniusWebhookSecret.length &&
+      crypto.timingSafeEqual(
+        Buffer.from(ngeniusHeaderSecret),
+        Buffer.from(configuredNgeniusWebhookSecret),
+      )
+    ) {
+      authorized = true;
+    } else if (petdropSig) {
+      const expected = crypto
+        .createHmac('sha256', WEBHOOK_SECRET)
+        .update(JSON.stringify(req.body || {}))
+        .digest('hex');
+
+      const sigBuf = Buffer.from(petdropSig);
+      const expBuf = Buffer.from(expected);
+      if (sigBuf.length === expBuf.length && crypto.timingSafeEqual(sigBuf, expBuf)) {
+        authorized = true;
+      } else {
+        return res.status(403).json({ error: 'invalid_webhook_signature' });
+      }
+    }
+
+    if (!authorized) {
       return res.status(401).json({ error: 'missing_signature' });
     }
-    const expected = crypto
-      .createHmac('sha256', WEBHOOK_SECRET)
-      .update(JSON.stringify(req.body || {}))
-      .digest('hex');
 
-    const sigBuf = Buffer.from(signature);
-    const expBuf = Buffer.from(expected);
-    if (sigBuf.length !== expBuf.length || !crypto.timingSafeEqual(sigBuf, expBuf)) {
-      return res.status(403).json({ error: 'invalid_webhook_signature' });
+    const { intent_id, event_type, eventName, order } = req.body || {};
+    const orderRef = typeof order?.reference === 'string' ? order.reference.trim() : '';
+
+    let intent = intent_id ? paymentIntents.get(String(intent_id)) : undefined;
+    if (!intent && orderRef) {
+      for (const candidate of paymentIntents.values()) {
+        if (candidate.gateway_reference === orderRef) {
+          intent = candidate;
+          break;
+        }
+      }
     }
 
-    const { intent_id, event_type } = req.body || {};
-    const intent = paymentIntents.get(String(intent_id || ''));
-    if (intent && event_type === 'payment.succeeded') {
-      intent.status = 'Paid';
-    } else if (intent && event_type === 'payment.failed') {
-      intent.status = 'Failed';
+    if (intent) {
+      if (event_type === 'payment.succeeded') {
+        intent.status = 'Paid';
+      } else if (event_type === 'payment.failed') {
+        intent.status = 'Failed';
+      } else if (typeof eventName === 'string' && eventName.trim()) {
+        const cleanEvent = eventName.trim().toUpperCase();
+        intent.gateway_state = cleanEvent;
+        intent.status = mapNGeniusStateToPetDropStatus(cleanEvent);
+      }
     }
     return res.json({ received: true });
   });
@@ -957,7 +1425,21 @@ export function createApp() {
       if (!req.authUser?.emailVerified) {
         return res.status(403).json({ error: 'email_verification_required' });
       }
-      const { file_name, file_mime, content_base64 } = req.body || {};
+      const {
+        file_name,
+        file_mime,
+        content_base64,
+        pet_name,
+        pet_species,
+        clinic_name,
+        product_name,
+        order_number,
+        customer_name,
+        customer_phone,
+        telegram_chat_id,
+        telegram_chat_id_2,
+        telegram_chat_ids,
+      } = req.body || {};
       const allowedMimes = ['application/pdf', 'image/jpeg', 'image/png', 'image/webp', 'image/avif'];
       if (!allowedMimes.includes(String(file_mime || ''))) {
         return res.status(400).json({
@@ -1006,13 +1488,144 @@ export function createApp() {
         size_bytes: buffer.length,
       });
 
+      let telegramSent = false;
+      let telegramChatIds: string[] = [];
+      if (shouldSendRxTelegramAlert(rxId)) {
+        try {
+          const storeChatIds = await getStoreTelegramChatIds();
+          const targetChatIds =
+            Array.isArray(telegram_chat_ids) || typeof telegram_chat_ids === 'string'
+              ? telegram_chat_ids
+              : typeof telegram_chat_id === 'string'
+                ? telegram_chat_id
+                : storeChatIds.primary;
+          const targetChatId2 =
+            typeof telegram_chat_id_2 === 'string' ? telegram_chat_id_2 : storeChatIds.secondary;
+
+          const tgRes = await sendTelegramPrescriptionAlert(
+            {
+              prescription_id: rxId,
+              pet_name: typeof pet_name === 'string' ? pet_name : undefined,
+              pet_species: typeof pet_species === 'string' ? pet_species : undefined,
+              clinic_name: typeof clinic_name === 'string' ? clinic_name : undefined,
+              product_name: typeof product_name === 'string' ? product_name : undefined,
+              order_number: typeof order_number === 'string' ? order_number : undefined,
+              file_name: safeOriginal,
+              file_mime: String(file_mime),
+              file_size_bytes: buffer.length,
+              customer_name:
+                typeof customer_name === 'string' && customer_name.trim()
+                  ? customer_name.trim()
+                  : req.authUser.name || 'PetDrop Customer',
+              customer_email: req.authUser.email,
+              customer_phone: typeof customer_phone === 'string' ? customer_phone : undefined,
+              user_id: req.authUser.uid,
+            },
+            {
+              chatIds: targetChatIds,
+              additionalChatId: targetChatId2,
+            },
+          );
+          telegramSent = tgRes.sent;
+          telegramChatIds = tgRes.chat_ids;
+        } catch (err) {
+          console.warn('Prescription upload Telegram alert error:', err);
+        }
+      }
+
       return res.status(201).json({
         id: rxId,
         file_name: safeOriginal,
         file_mime: String(file_mime),
         file_size_bytes: buffer.length,
         private_storage_ref: `private://prescriptions/${storedFilename}`,
+        telegram_sent: telegramSent,
+        telegram_chat_ids: telegramChatIds,
       });
+    },
+  );
+
+  // Prescription Upload Notification Endpoint (Telegram Alert to configured chat IDs)
+  app.post(
+    '/api/v1/notifications/prescription/',
+    rateLimit(25, 60_000),
+    verifyFirebaseAuth,
+    async (req: AuthenticatedRequest, res) => {
+      if (!req.authUser?.emailVerified) {
+        return res.status(403).json({
+          error: 'email_verification_required',
+          message: 'Please verify your email before dispatching notifications.',
+        });
+      }
+      const {
+        prescription_id,
+        pet_name,
+        pet_species,
+        clinic_name,
+        product_name,
+        order_number,
+        file_name,
+        file_mime,
+        file_size_bytes,
+        customer_name,
+        customer_phone,
+        telegram_chat_id,
+        telegram_chat_id_2,
+        telegram_chat_ids,
+      } = req.body || {};
+
+      const cleanRxId = String(prescription_id || '').trim();
+      if (!cleanRxId) {
+        return res.status(400).json({ error: 'missing_prescription_id' });
+      }
+
+      if (!shouldSendRxTelegramAlert(cleanRxId)) {
+        return res.json({
+          mode: 'telegram_bot',
+          sent: true,
+          sent_count: 1,
+          total_recipients: 1,
+          chat_ids: [],
+          deduplicated: true,
+        });
+      }
+
+      const storeChatIds = await getStoreTelegramChatIds();
+      const targetChatIds =
+        Array.isArray(telegram_chat_ids) || typeof telegram_chat_ids === 'string'
+          ? telegram_chat_ids
+          : typeof telegram_chat_id === 'string'
+            ? telegram_chat_id
+            : storeChatIds.primary;
+      const targetChatId2 =
+        typeof telegram_chat_id_2 === 'string' ? telegram_chat_id_2 : storeChatIds.secondary;
+
+      const result = await sendTelegramPrescriptionAlert(
+        {
+          prescription_id: cleanRxId,
+          pet_name: typeof pet_name === 'string' ? pet_name : undefined,
+          pet_species: typeof pet_species === 'string' ? pet_species : undefined,
+          clinic_name: typeof clinic_name === 'string' ? clinic_name : undefined,
+          product_name: typeof product_name === 'string' ? product_name : undefined,
+          order_number: typeof order_number === 'string' ? order_number : undefined,
+          file_name: typeof file_name === 'string' ? file_name : undefined,
+          file_mime: typeof file_mime === 'string' ? file_mime : undefined,
+          file_size_bytes: Number(file_size_bytes) || undefined,
+          customer_name:
+            typeof customer_name === 'string' && customer_name.trim()
+              ? customer_name.trim()
+              : req.authUser.name || 'PetDrop Customer',
+          customer_email: req.authUser.email,
+          customer_phone: typeof customer_phone === 'string' ? customer_phone : undefined,
+          user_id: req.authUser.uid,
+        },
+        {
+          chatIds: targetChatIds,
+          additionalChatId: targetChatId2,
+        },
+      );
+
+      return res.json(result);
     },
   );
 
@@ -1550,36 +2163,276 @@ export function createApp() {
     },
   );
 
-  // Live Max Express UAE Delivery Tracking Proxy (Strict Input Validation + Clean JSON Extraction)
-  app.post('/api/v1/tracking/maxex/', rateLimit(25, 60_000), async (req, res) => {
-    const rawTrackingNumber =
-      typeof req.body?.tracking_number === 'string'
-        ? req.body.tracking_number
-        : typeof req.body?.trackingNumber === 'string'
-          ? req.body.trackingNumber
-          : '';
-    const trackingNumber = rawTrackingNumber.trim();
-    if (!isValidTrackingNumber(trackingNumber)) {
-      return res.status(400).json({
-        error: 'invalid_tracking_number',
+  async function fetchOrderTrackingRecord(orderNumber: string): Promise<{
+    order_number: string;
+    order_status: string;
+    dispatched: boolean;
+    tracking_number?: string;
+    courier_name?: string;
+  } | null> {
+    if (!isValidOrderId(orderNumber)) return null;
+    try {
+      const res = await fetch(
+        `${getFirestoreRestBase()}/order_tracking/${encodeURIComponent(orderNumber)}`,
+      );
+      if (!res.ok) return null;
+      const json = (await res.json()) as { fields?: Record<string, FirestoreValue> };
+      const f = json.fields;
+      if (!f) return null;
+      return {
+        order_number: f.order_number?.stringValue || orderNumber,
+        order_status: f.order_status?.stringValue || 'Pending',
+        dispatched: Boolean(f.dispatched?.booleanValue),
+        tracking_number: f.tracking_number?.stringValue,
+        courier_name: f.courier_name?.stringValue,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  async function fetchLegacyUserOrderTracking(
+    orderNumber: string,
+    uid: string,
+    idToken: string,
+  ): Promise<{
+    order_number: string;
+    order_status: string;
+    dispatched: boolean;
+    tracking_number?: string;
+    courier_name?: string;
+  } | null> {
+    if (!isValidOrderId(orderNumber) || !uid || !idToken) return null;
+    try {
+      const res = await fetch(`${getFirestoreRestBase()}:runQuery`, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${idToken}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify({
+          structuredQuery: {
+            from: [{ collectionId: 'orders' }],
+            where: {
+              compositeFilter: {
+                op: 'AND',
+                filters: [
+                  {
+                    fieldFilter: {
+                      field: { fieldPath: 'user_id' },
+                      op: 'EQUAL',
+                      value: { stringValue: uid },
+                    },
+                  },
+                  {
+                    fieldFilter: {
+                      field: { fieldPath: 'order_number' },
+                      op: 'EQUAL',
+                      value: { stringValue: orderNumber },
+                    },
+                  },
+                ],
+              },
+            },
+            limit: 1,
+          },
+        }),
+      });
+      if (!res.ok) return null;
+      const rows = (await res.json()) as Array<{
+        document?: { fields?: Record<string, FirestoreValue> };
+      }>;
+      const f = rows?.[0]?.document?.fields;
+      if (!f) return null;
+      const trackingNum = f.tracking_number?.stringValue?.trim();
+      return {
+        order_number: f.order_number?.stringValue || orderNumber,
+        order_status: f.order_status?.stringValue || 'Pending',
+        dispatched: Boolean(trackingNum),
+        tracking_number: trackingNum || undefined,
+        courier_name: f.courier_name?.stringValue,
+      };
+    } catch {
+      return null;
+    }
+  }
+
+  // Customer Order-ID-Only Tracking (Customers search strictly by Order ID; resolves linked courier Track ID on server)
+  app.post('/api/v1/tracking/order/', rateLimit(30, 60_000), async (req, res) => {
+    const rawOrderId =
+      typeof req.body?.order_id === 'string'
+        ? req.body.order_id
+        : typeof req.body?.orderId === 'string'
+          ? req.body.orderId
+          : typeof req.body?.order_number === 'string'
+            ? req.body.order_number
+            : '';
+    const orderNumber = normalizeOrderId(rawOrderId);
+    const fetchedAt = new Date().toISOString();
+
+    if (!isValidOrderId(orderNumber)) {
+      return res.status(404).json({
+        error: 'incorrect_order_id',
+        found: false,
+        status: 'invalid',
+        orderNumber: rawOrderId.trim(),
+        message: 'Incorrect Order ID. Please enter a valid PetDrop Order ID (e.g. PD-123456).',
+        steps: [],
+        history: [],
+        fetchedAt,
+      });
+    }
+
+    let record = await fetchOrderTrackingRecord(orderNumber);
+    if (!record) {
+      const authHeader = String(req.headers.authorization || '');
+      if (authHeader.startsWith('Bearer ')) {
+        const token = authHeader.slice(7).trim();
+        if (token) {
+          try {
+            const decoded = await adminAuth.verifyIdToken(token);
+            record = await fetchLegacyUserOrderTracking(orderNumber, decoded.uid, token);
+          } catch {
+            // ignore optional token verification failure
+          }
+        }
+      }
+    }
+
+    if (!record) {
+      return res.status(404).json({
+        error: 'incorrect_order_id',
+        found: false,
+        status: 'invalid',
+        orderNumber,
+        message: 'Incorrect Order ID. No order matches that Order ID.',
+        steps: [],
+        history: [],
+        fetchedAt,
+      });
+    }
+
+    if (record.order_status === 'Cancelled' || record.order_status === 'Refunded') {
+      return res.json({
+        found: true,
+        status: 'cancelled',
+        orderNumber,
+        orderStatus: record.order_status,
+        message: `Order ${orderNumber} has been ${record.order_status.toLowerCase()}.`,
+        steps: [],
+        history: [],
+        fetchedAt,
+      });
+    }
+
+    const linkedTrackId = (record.tracking_number || '').trim();
+    if (!linkedTrackId) {
+      return res.json({
+        found: true,
+        status: 'waiting_for_dispatch',
+        orderNumber,
+        orderStatus: record.order_status,
+        courier: 'Max Express UAE (Manual Despatch)',
         message:
-          'Enter a valid Max Express tracking number (3–40 letters, numbers, hyphens, or underscores).',
+          'Waiting for despatch — your order is confirmed and courier tracking will appear once our team manually registers it with the courier.',
+        steps: [
+          { label: 'Order Placed', status: 'complete' },
+          { label: 'Waiting for Despatch', status: 'active' },
+          { label: 'In Transit', status: 'pending' },
+          { label: 'Delivered', status: 'pending' },
+        ],
+        history: [],
+        fetchedAt,
       });
     }
 
     try {
-      const result = await lookupMaxExTracking(trackingNumber);
-      return res.json(result);
+      const courierResult = await lookupMaxExTracking(linkedTrackId);
+      if (!courierResult.found) {
+        return res.json({
+          found: true,
+          status: 'dispatched',
+          orderNumber,
+          orderStatus: record.order_status,
+          courier: record.courier_name || courierResult.courier,
+          courierUrl: courierResult.courierUrl,
+          message:
+            'Your order has been dispatched to the courier. Live scan updates will appear shortly.',
+          steps: [
+            { label: 'Order Placed', status: 'complete' },
+            { label: 'Dispatched', status: 'complete' },
+            { label: 'Awaiting Courier Scan', status: 'active' },
+            { label: 'Delivered', status: 'pending' },
+          ],
+          history: [],
+          fetchedAt: courierResult.fetchedAt,
+        });
+      }
+
+      return res.json({
+        found: true,
+        status: 'dispatched',
+        orderNumber,
+        orderStatus: record.order_status,
+        courier: courierResult.courier || record.courier_name || 'Max Express UAE',
+        courierUrl: courierResult.courierUrl,
+        steps: courierResult.steps,
+        summary: courierResult.summary,
+        history: courierResult.history,
+        fetchedAt: courierResult.fetchedAt,
+      });
     } catch (err) {
       return res.status(502).json({
         error: 'courier_lookup_failed',
         message:
           err instanceof Error
             ? err.message
-            : 'Unable to reach Max Express tracking service right now.',
+            : 'Unable to reach courier tracking service right now.',
       });
     }
   });
+
+  // Admin-Only Max Express UAE Courier Preview Proxy (Strict Input Validation + Clean JSON Extraction)
+  app.post(
+    '/api/v1/tracking/maxex/',
+    rateLimit(25, 60_000),
+    verifyFirebaseAuth,
+    async (req: AuthenticatedRequest, res) => {
+      if (!req.authUser?.isAdmin) {
+        return res.status(403).json({
+          error: 'admin_required',
+          message: 'Customers track deliveries using Order IDs only.',
+        });
+      }
+      const rawTrackingNumber =
+        typeof req.body?.tracking_number === 'string'
+          ? req.body.tracking_number
+          : typeof req.body?.trackingNumber === 'string'
+            ? req.body.trackingNumber
+            : '';
+      const trackingNumber = rawTrackingNumber.trim();
+      if (!isValidTrackingNumber(trackingNumber)) {
+        return res.status(400).json({
+          error: 'invalid_tracking_number',
+          message:
+            'Enter a valid Max Express tracking number (3–40 letters, numbers, hyphens, or underscores).',
+        });
+      }
+
+      try {
+        const result = await lookupMaxExTracking(trackingNumber);
+        return res.json(result);
+      } catch (err) {
+        return res.status(502).json({
+          error: 'courier_lookup_failed',
+          message:
+            err instanceof Error
+              ? err.message
+              : 'Unable to reach Max Express tracking service right now.',
+        });
+      }
+    },
+  );
 
   // OpenAPI / Swagger Schema
   app.get('/api/v1/schema/', (_req, res) => {
@@ -1599,9 +2452,11 @@ export function createApp() {
         '/api/v1/checkout/validate/': {
           post: { summary: 'Calculate server-authoritative totals, 5% UAE VAT, shipping, and signature' },
         },
-        '/api/v1/payments/create/': { post: { summary: 'Create idempotent payment intent' } },
-        '/api/v1/payments/verify/': { post: { summary: 'Verify payment intent status' } },
-        '/api/v1/payments/webhook/': { post: { summary: 'HMAC-SHA256 verified payment webhook' } },
+        '/api/v1/payments/config/': { get: { summary: 'Get active UAE payment gateway & N-Genius Live/Sandbox status' } },
+        '/api/v1/payments/test-connection/': { post: { summary: 'Admin-only connectivity test for N-Genius credentials' } },
+        '/api/v1/payments/create/': { post: { summary: 'Create idempotent payment intent or N-Genius payment link order' } },
+        '/api/v1/payments/verify/': { post: { summary: 'Verify payment intent status against N-Genius Online' } },
+        '/api/v1/payments/webhook/': { post: { summary: 'HMAC-SHA256 & N-Genius verified payment webhook' } },
         '/api/v1/prescriptions/upload/': {
           post: { summary: 'Upload private prescription document outside public webroot' },
         },

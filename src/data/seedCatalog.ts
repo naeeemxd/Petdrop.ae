@@ -47,6 +47,7 @@ export const DEFAULT_STORE_SETTINGS: StoreSettings = {
   free_shipping_threshold: 150,
   standard_shipping_fee: 18,
   express_shipping_fee: 35,
+  same_day_shipping_fee: 45,
   cod_enabled: true,
   online_gateway_enabled: true,
   // UAE compliance: restricted-medicine sales disabled by default until regulatory licensing is verified

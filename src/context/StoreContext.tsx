@@ -237,21 +237,27 @@ export function StoreProvider({ children }: { children: React.ReactNode }) {
       return;
     }
 
+    const itemImage = activeVariant?.image || product.images[0] || '';
     const existingIdx = cart.findIndex(
       (i) => i.product_id === product.id && i.variant_id === activeVariant?.id,
     );
     const next = [...cart];
     if (existingIdx >= 0) {
       const targetQty = Math.min(maxStock, next[existingIdx].quantity + quantity);
-      next[existingIdx] = { ...next[existingIdx], quantity: targetQty, unit_price: unitPrice };
+      next[existingIdx] = {
+        ...next[existingIdx],
+        quantity: targetQty,
+        unit_price: unitPrice,
+        image: itemImage,
+      };
     } else {
       next.push({
         product_id: product.id,
-        variant_id: activeVariant?.id,
-        variant_label: activeVariant?.label,
+        ...(activeVariant?.id ? { variant_id: activeVariant.id } : {}),
+        ...(activeVariant?.label ? { variant_label: activeVariant.label } : {}),
         sku,
         name: product.name,
-        image: product.images[0] || '',
+        image: itemImage,
         unit_price: unitPrice,
         quantity: Math.min(maxStock, quantity),
         prescription_required: product.prescription_required,

@@ -14,6 +14,7 @@ import {
   Award,
   Boxes,
   Check,
+  CreditCard,
   Database,
   FileCheck2,
   Gift,
@@ -59,7 +60,11 @@ import {
 } from '../utils/catalogHelpers';
 import {
   deleteAdminProductOnServer,
+  fetchPaymentGatewayConfig,
+  type NGeniusConnectionTestResult,
+  type PaymentGatewayConfigStatus,
   syncAdminProductToServer,
+  testNGeniusGatewayConnection,
 } from '../services/apiClient';
 import {
   adminDeleteBrand,
@@ -138,6 +143,11 @@ export function AdminDashboardPage() {
   const [inventory, setInventory] = useState<InventoryRecord[]>([]);
   const [movements, setMovements] = useState<InventoryMovement[]>([]);
   const [staff, setStaff] = useState<AdminMember[]>([]);
+  const [gatewayStatus, setGatewayStatus] = useState<PaymentGatewayConfigStatus | null>(null);
+  const [testingGateway, setTestingGateway] = useState(false);
+  const [gatewayTestResult, setGatewayTestResult] = useState<NGeniusConnectionTestResult | null>(
+    null,
+  );
 
   // New Product Form
   const [newProdName, setNewProdName] = useState('');
@@ -191,10 +201,14 @@ export function AdminDashboardPage() {
 
   // Editable Settings State
   const [settingsDraft, setSettingsDraft] = useState<StoreSettings>(settings);
+  const [settingsDirty, setSettingsDirty] = useState(false);
+  const [savingSettings, setSavingSettings] = useState(false);
 
   useEffect(() => {
-    setSettingsDraft(settings);
-  }, [settings]);
+    if (!settingsDirty) {
+      setSettingsDraft(settings);
+    }
+  }, [settings, settingsDirty]);
 
   const loadOperationalData = async () => {
     if (!user || !staffRole) return;
@@ -220,6 +234,13 @@ export function AdminDashboardPage() {
   useEffect(() => {
     if ((tab === 'prescriptions' || tab === 'orders' || tab === 'inventory') && user && staffRole) {
       void loadOperationalData();
+    }
+    if (tab === 'settings' && user && staffRole) {
+      void fetchPaymentGatewayConfig()
+        .then((cfg) => setGatewayStatus(cfg))
+        .catch(() => {
+          // Non-fatal
+        });
     }
   }, [tab, user, staffRole]);
 
@@ -312,6 +333,24 @@ export function AdminDashboardPage() {
           v.compare_at_price > 0
             ? v.compare_at_price
             : undefined;
+        const cleanImage =
+          typeof v.image === 'string' && v.image.trim().length > 0
+            ? v.image.trim().slice(0, 500)
+            : undefined;
+        const cleanIngredients =
+          typeof v.ingredients === 'string' && v.ingredients.trim().length > 0
+            ? v.ingredients.trim().slice(0, 2000)
+            : undefined;
+        const cleanSpecs: Record<string, string> = {};
+        if (v.specifications && typeof v.specifications === 'object') {
+          Object.entries(v.specifications).forEach(([k, val]) => {
+            const trimmedKey = k.trim().slice(0, 100);
+            const trimmedVal = String(val ?? '').trim().slice(0, 300);
+            if (trimmedKey && trimmedVal) {
+              cleanSpecs[trimmedKey] = trimmedVal;
+            }
+          });
+        }
         return {
           id: v.id || `v-${idx + 1}`,
           label: v.label.trim(),
@@ -319,6 +358,9 @@ export function AdminDashboardPage() {
           price: Number.isFinite(Number(v.price)) && Number(v.price) >= 0 ? Number(v.price) : fallbackPrice,
           ...(parsedCompare !== undefined ? { compare_at_price: parsedCompare } : {}),
           stock: Math.max(0, Math.floor(Number(v.stock ?? fallbackStock) || 0)),
+          ...(cleanImage ? { image: cleanImage } : {}),
+          ...(cleanIngredients ? { ingredients: cleanIngredients } : {}),
+          ...(Object.keys(cleanSpecs).length > 0 ? { specifications: cleanSpecs } : {}),
         };
       });
   };
@@ -342,14 +384,19 @@ export function AdminDashboardPage() {
       newProdCats,
     );
     const selectedCategory = categories.find((c) => c.id === normalizedCats.category_id);
-    const resolvedImages =
-      newProdImages.length > 0
-        ? newProdImages
-        : [selectedCategory?.image || HERO_MEDIA.salmonDogFood];
 
     const basePrice = Number(newProdPrice) || 95;
     const baseStock = Number(newProdStock) || 0;
     const cleanVariants = sanitizeVariants(newProdVariants, newProdSku, basePrice, baseStock);
+    const variantGalleryImages = cleanVariants
+      .map((v) => v.image)
+      .filter((img): img is string => Boolean(img));
+    const resolvedImages =
+      newProdImages.length > 0
+        ? newProdImages
+        : variantGalleryImages.length > 0
+          ? Array.from(new Set(variantGalleryImages)).slice(0, 10)
+          : [selectedCategory?.image || HERO_MEDIA.salmonDogFood];
     const resolvedPrice =
       newProdPrice.trim() !== '' && Number(newProdPrice) > 0
         ? Number(newProdPrice)
@@ -829,6 +876,7 @@ export function AdminDashboardPage() {
 
               <ProductVariantsManager
                 variants={newProdVariants}
+                productImages={newProdImages}
                 baseSku={newProdSku}
                 basePrice={Number(newProdPrice) || 95}
                 baseStock={Number(newProdStock) || 25}
@@ -912,7 +960,12 @@ export function AdminDashboardPage() {
                                 ...p,
                                 category_ids: getProductCategoryIds(p),
                                 images: [...(p.images || [])],
-                                variants: (p.variants || []).map((v) => ({ ...v })),
+                                variants: (p.variants || []).map((v) => ({
+                                  ...v,
+                                  ...(v.specifications
+                                    ? { specifications: { ...v.specifications } }
+                                    : {}),
+                                })),
                                 specifications: { ...(p.specifications || {}) },
                               });
                               setEditingSpecRows(specRecordToRows(p.specifications));
@@ -1143,6 +1196,7 @@ export function AdminDashboardPage() {
 
                   <ProductVariantsManager
                     variants={editingProduct.variants || []}
+                    productImages={editingProduct.images}
                     baseSku={editingProduct.sku}
                     basePrice={editingProduct.price}
                     baseStock={editingProduct.stock}
@@ -1799,9 +1853,21 @@ export function AdminDashboardPage() {
           <form
             onSubmit={async (e) => {
               e.preventDefault();
-              await adminSaveStoreSettings(settingsDraft);
-              refetchCatalog();
-              pushToast('Store settings saved to Firestore.');
+              setSavingSettings(true);
+              try {
+                await adminSaveStoreSettings(settingsDraft);
+                setSettingsDirty(false);
+                await refetchCatalog();
+                pushToast('Store settings and shipping charges saved to Firestore.');
+              } catch (err) {
+                console.error('Failed to save store settings:', err);
+                pushToast(
+                  'Could not save store settings. Ensure you are signed in as Super Admin and all values are valid.',
+                  'error',
+                );
+              } finally {
+                setSavingSettings(false);
+              }
             }}
             className="bg-white border border-[#E5E9E3] rounded-xl p-6 space-y-5"
           >
@@ -1809,27 +1875,145 @@ export function AdminDashboardPage() {
             <div className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 gap-4">
               <div>
                 <label className="block text-xs text-[#8A928C] mb-1">Brand Name</label>
-                <input value={settingsDraft.brand_name} onChange={(e) => setSettingsDraft({ ...settingsDraft, brand_name: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
+                <input
+                  value={settingsDraft.brand_name}
+                  onChange={(e) => {
+                    setSettingsDirty(true);
+                    setSettingsDraft({ ...settingsDraft, brand_name: e.target.value });
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
               </div>
               <div>
                 <label className="block text-xs text-[#8A928C] mb-1">Currency</label>
-                <input value={settingsDraft.currency_code} onChange={(e) => setSettingsDraft({ ...settingsDraft, currency_code: e.target.value })} className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
+                <input
+                  value={settingsDraft.currency_code}
+                  onChange={(e) => {
+                    setSettingsDirty(true);
+                    setSettingsDraft({ ...settingsDraft, currency_code: e.target.value });
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
               </div>
               <div>
                 <label className="block text-xs text-[#8A928C] mb-1">UAE VAT (%)</label>
-                <input type="number" step="0.5" value={settingsDraft.vat_rate_percent} onChange={(e) => setSettingsDraft({ ...settingsDraft, vat_rate_percent: Number(e.target.value) })} className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
+                <input
+                  type="number"
+                  required
+                  min={0}
+                  max={30}
+                  step="0.01"
+                  aria-label="UAE VAT (%)"
+                  value={Number.isFinite(settingsDraft.vat_rate_percent) ? settingsDraft.vat_rate_percent : ''}
+                  onChange={(e) => {
+                    setSettingsDirty(true);
+                    const raw = e.target.value;
+                    setSettingsDraft({
+                      ...settingsDraft,
+                      vat_rate_percent:
+                        raw === '' ? Number.NaN : Math.max(0, Math.min(30, Number(raw))),
+                    });
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
               </div>
               <div>
                 <label className="block text-xs text-[#8A928C] mb-1">Free Shipping Threshold (AED)</label>
-                <input type="number" value={settingsDraft.free_shipping_threshold} onChange={(e) => setSettingsDraft({ ...settingsDraft, free_shipping_threshold: Number(e.target.value) })} className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
+                <input
+                  type="number"
+                  required
+                  min={0}
+                  step="0.01"
+                  aria-label="Free Shipping Threshold (AED)"
+                  value={
+                    Number.isFinite(settingsDraft.free_shipping_threshold)
+                      ? settingsDraft.free_shipping_threshold
+                      : ''
+                  }
+                  onChange={(e) => {
+                    setSettingsDirty(true);
+                    const raw = e.target.value;
+                    setSettingsDraft({
+                      ...settingsDraft,
+                      free_shipping_threshold: raw === '' ? Number.NaN : Math.max(0, Number(raw)),
+                    });
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
               </div>
               <div>
                 <label className="block text-xs text-[#8A928C] mb-1">Standard Shipping Fee (AED)</label>
-                <input type="number" value={settingsDraft.standard_shipping_fee} onChange={(e) => setSettingsDraft({ ...settingsDraft, standard_shipping_fee: Number(e.target.value) })} className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
+                <input
+                  type="number"
+                  required
+                  min={0}
+                  step="0.01"
+                  aria-label="Standard Shipping Fee (AED)"
+                  value={
+                    Number.isFinite(settingsDraft.standard_shipping_fee)
+                      ? settingsDraft.standard_shipping_fee
+                      : ''
+                  }
+                  onChange={(e) => {
+                    setSettingsDirty(true);
+                    const raw = e.target.value;
+                    setSettingsDraft({
+                      ...settingsDraft,
+                      standard_shipping_fee: raw === '' ? Number.NaN : Math.max(0, Number(raw)),
+                    });
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
               </div>
               <div>
                 <label className="block text-xs text-[#8A928C] mb-1">Express Shipping Fee (AED)</label>
-                <input type="number" value={settingsDraft.express_shipping_fee} onChange={(e) => setSettingsDraft({ ...settingsDraft, express_shipping_fee: Number(e.target.value) })} className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm" />
+                <input
+                  type="number"
+                  required
+                  min={0}
+                  step="0.01"
+                  aria-label="Express Shipping Fee (AED)"
+                  value={
+                    Number.isFinite(settingsDraft.express_shipping_fee)
+                      ? settingsDraft.express_shipping_fee
+                      : ''
+                  }
+                  onChange={(e) => {
+                    setSettingsDirty(true);
+                    const raw = e.target.value;
+                    setSettingsDraft({
+                      ...settingsDraft,
+                      express_shipping_fee: raw === '' ? Number.NaN : Math.max(0, Number(raw)),
+                    });
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
+              </div>
+              <div>
+                <label className="block text-xs text-[#8A928C] mb-1">Same-Day Dubai Shipping Fee (AED)</label>
+                <input
+                  type="number"
+                  required
+                  min={0}
+                  step="0.01"
+                  aria-label="Same-Day Dubai Shipping Fee (AED)"
+                  value={
+                    settingsDraft.same_day_shipping_fee === undefined
+                      ? 45
+                      : Number.isFinite(settingsDraft.same_day_shipping_fee)
+                        ? settingsDraft.same_day_shipping_fee
+                        : ''
+                  }
+                  onChange={(e) => {
+                    setSettingsDirty(true);
+                    const raw = e.target.value;
+                    setSettingsDraft({
+                      ...settingsDraft,
+                      same_day_shipping_fee: raw === '' ? Number.NaN : Math.max(0, Number(raw)),
+                    });
+                  }}
+                  className="w-full px-3 py-2 rounded-lg border border-[#E5E9E3] text-sm"
+                />
               </div>
               <div>
                 <label className="block text-xs text-[#8A928C] mb-1">WhatsApp / Support Number</label>
@@ -1897,8 +2081,145 @@ export function AdminDashboardPage() {
               </label>
               <label className="flex items-center gap-2.5 text-sm">
                 <input type="checkbox" checked={settingsDraft.online_gateway_enabled} onChange={(e) => setSettingsDraft({ ...settingsDraft, online_gateway_enabled: e.target.checked })} className="accent-[#285943]" />
-                Enable UAE Online Payment Gateway Layer
+                Enable UAE Online Payment Gateway (Network International N-Genius)
               </label>
+
+              <div
+                className="p-4 rounded-xl bg-[#F6F3E9] border border-[#E5E9E3] space-y-2.5"
+                data-testid="admin-ngenius-status-card"
+              >
+                <div className="flex flex-wrap items-center justify-between gap-2">
+                  <div className="flex items-center gap-2 text-sm font-bold text-[#303A34]">
+                    <CreditCard className="w-4 h-4 text-[#285943]" />
+                    Network International N-Genius{' '}
+                    {gatewayStatus?.sandbox_mode ? 'Sandbox' : 'Live Production'} Status
+                  </div>
+                  <div className="flex items-center gap-2">
+                    <span
+                      className={`text-[11px] font-semibold px-2.5 py-0.5 rounded border ${
+                        gatewayStatus?.ngenius_configured
+                          ? 'bg-[#EEF4ED] text-[#285943] border-[#A8C99A]'
+                          : 'bg-white text-amber-700 border-amber-300'
+                      }`}
+                    >
+                      {gatewayStatus?.ngenius_configured
+                        ? gatewayStatus?.sandbox_mode
+                          ? 'Sandbox Credentials Set'
+                          : 'Live Credentials Set'
+                        : 'Credentials Needed for Hosted Payment Links'}
+                    </span>
+                    <button
+                      type="button"
+                      disabled={testingGateway}
+                      onClick={async () => {
+                        setTestingGateway(true);
+                        try {
+                          const res = await testNGeniusGatewayConnection();
+                          setGatewayTestResult(res);
+                          if (res.connected) {
+                            pushToast(
+                              res.sandbox_mode
+                                ? 'N-Genius Sandbox token exchange succeeded.'
+                                : 'N-Genius Live authentication succeeded.',
+                              'success',
+                            );
+                          } else {
+                            pushToast(res.error || 'N-Genius connection test failed.', 'error');
+                          }
+                        } catch (err) {
+                          setGatewayTestResult({
+                            connected: false,
+                            api_base:
+                              gatewayStatus?.api_base ||
+                              'https://api-gateway.ngenius-payments.com',
+                            sandbox_mode: Boolean(gatewayStatus?.sandbox_mode),
+                            realm_name: 'networkinternational',
+                            error:
+                              err instanceof Error
+                                ? err.message
+                                : 'Failed to test N-Genius connection.',
+                          });
+                        } finally {
+                          setTestingGateway(false);
+                        }
+                      }}
+                      className="px-3 py-1 rounded-md border border-[#285943] text-[#285943] text-xs font-semibold hover:bg-[#EEF4ED] disabled:opacity-60"
+                    >
+                      {testingGateway
+                        ? 'Testing...'
+                        : gatewayStatus?.sandbox_mode
+                          ? 'Test Sandbox Connection'
+                          : 'Test Live Connection'}
+                    </button>
+                  </div>
+                </div>
+                <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 text-xs text-[#303A34]/80 pt-1">
+                  <div>
+                    <span className="text-[#8A928C] block">
+                      {gatewayStatus?.sandbox_mode ? 'Sandbox API Base' : 'Live API Base'}
+                    </span>
+                    <span className="font-mono text-[11px] break-all">
+                      {gatewayStatus?.api_base || 'https://api-gateway.ngenius-payments.com'}
+                    </span>
+                  </div>
+                  <div>
+                    <span className="text-[#8A928C] block">Payment Action</span>
+                    <span className="font-semibold">{gatewayStatus?.action || 'SALE'}</span>
+                  </div>
+                  <div>
+                    <span className="text-[#8A928C] block">Server Credentials</span>
+                    <span>
+                      API Key: {gatewayStatus?.has_api_key ? 'Set' : 'Missing'} · Outlet Ref:{' '}
+                      {gatewayStatus?.has_outlet_ref ? 'Set' : 'Missing'}
+                    </span>
+                  </div>
+                </div>
+                {gatewayStatus?.api_key_format_warning && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900">
+                    {gatewayStatus.api_key_format_warning}
+                  </div>
+                )}
+                {gatewayStatus?.outlet_ref_format_warning && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900">
+                    {gatewayStatus.outlet_ref_format_warning}
+                  </div>
+                )}
+                {gatewayStatus?.unused_env_vars && gatewayStatus.unused_env_vars.length > 0 && (
+                  <div className="p-2.5 rounded-lg bg-amber-50 border border-amber-300 text-xs text-amber-900">
+                    Unused old variables detected in Secrets (ignored automatically):{' '}
+                    <code className="font-mono">{gatewayStatus.unused_env_vars.join(', ')}</code>. You can safely delete these; only{' '}
+                    <code className="font-mono">NGENIUS_API_KEY</code> and{' '}
+                    <code className="font-mono">NGENIUS_OUTLET_REF</code> are required.
+                  </div>
+                )}
+                {gatewayTestResult && (
+                  <div
+                    className={`p-2.5 rounded-lg border text-xs ${
+                      gatewayTestResult.connected
+                        ? 'bg-[#EEF4ED] border-[#A8C99A] text-[#285943]'
+                        : 'bg-red-50 border-red-200 text-red-800'
+                    }`}
+                  >
+                    {gatewayTestResult.connected
+                      ? `${gatewayTestResult.sandbox_mode ? 'Sandbox Token & Outlet' : 'Live N-Genius Token'} Verified (${gatewayTestResult.api_base}, realm: ${gatewayTestResult.realm_name}${gatewayTestResult.detected_currency ? `, active outlet currency: ${gatewayTestResult.detected_currency}` : ''}). Ready for hosted payment links.`
+                      : gatewayTestResult.error || 'N-Genius authentication failed.'}
+                  </div>
+                )}
+                <div className="p-3 rounded-lg bg-white/70 border border-[#E5E9E3] space-y-1.5 text-xs text-[#303A34]">
+                  <p className="font-semibold text-[#285943]">Where to find these 2 secrets in your Live N-Genius Portal:</p>
+                  <ol className="list-decimal list-inside space-y-1 text-[#303A34]/90 pl-1">
+                    <li>
+                      <strong>NGENIUS_OUTLET_REF:</strong> In your N-Genius Portal, go to <em>Settings &rarr; Organisational hierarchy</em> &rarr; click your outlet &rarr; copy the 36-character <code>REFERENCE</code> UUID (as shown in your screenshot).
+                    </li>
+                    <li>
+                      <strong>NGENIUS_API_KEY:</strong> In the same portal, go to <em>Settings &rarr; Integration &rarr; Service Accounts</em> &rarr; click <strong>Add</strong> (select Type: <em>Merchant Service Account</em>) &rarr; copy the generated Base64 API Key.
+                    </li>
+                  </ol>
+                </div>
+                <p className="text-[11px] text-[#8A928C]">
+                  Add your Live N-Genius Base64 Service Account key as <code>NGENIUS_API_KEY</code> and your Ecommerce / Pay-by-Link Outlet UUID as <code>NGENIUS_OUTLET_REF</code> in AI Studio Settings &rarr; Secrets. Secret keys remain strictly server-side.
+                </p>
+              </div>
               <div className="p-4 rounded-xl bg-[#EEF4ED] border border-[#A8C99A] space-y-1.5">
                 <label className="flex items-center gap-2.5 text-sm font-bold text-[#285943]">
                   <input
@@ -1916,8 +2237,12 @@ export function AdminDashboardPage() {
               </div>
             </div>
 
-            <button type="submit" className="px-6 py-2.5 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433]">
-              Save Store Settings
+            <button
+              type="submit"
+              disabled={savingSettings}
+              className="px-6 py-2.5 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433] disabled:opacity-60"
+            >
+              {savingSettings ? 'Saving Settings...' : 'Save Store Settings'}
             </button>
           </form>
         )}

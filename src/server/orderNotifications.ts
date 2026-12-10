@@ -17,6 +17,8 @@ export interface OrderNotificationAddress {
   building?: string;
   apartment?: string;
   delivery_instructions?: string;
+  lat?: number;
+  lng?: number;
 }
 
 export interface OrderNotificationPayload {
@@ -27,6 +29,9 @@ export interface OrderNotificationPayload {
   delivery_method?: string;
   payment_method?: string;
   payment_status?: string;
+  gateway_reference?: string;
+  card_scheme?: string;
+  card_pan?: string;
   shipping_address?: OrderNotificationAddress;
   items?: OrderNotificationItem[];
   subtotal?: number;
@@ -258,6 +263,202 @@ export function buildOrderNotificationContent(
   };
 }
 
+function formatDubaiTimestamp(date = new Date()): string {
+  try {
+    return new Intl.DateTimeFormat('en-GB', {
+      timeZone: 'Asia/Dubai',
+      day: '2-digit',
+      month: 'short',
+      year: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: true,
+    }).format(date);
+  } catch {
+    return date.toISOString();
+  }
+}
+
+export function buildTelegramOrderMessage(
+  input: DispatchOrderNotificationsInput,
+): {
+  htmlMessage: string;
+  fallbackText: string;
+} {
+  const { plainText } = buildOrderNotificationContent(input);
+  const order = input.order || {};
+  const currency = sanitizeHeaderText(order.currency || 'AED', 10) || 'AED';
+  const orderNumber = sanitizeHeaderText(order.order_number || '', 40);
+  const customerName = sanitizeHeaderText(order.customer_name || 'PetDrop Customer', 100);
+  const customerEmail = sanitizeHeaderText(order.customer_email || input.authenticatedEmail, 120);
+  const customerPhone = sanitizeHeaderText(order.customer_phone || '', 40);
+  const paymentStatus = sanitizeHeaderText(order.payment_status || '', 40);
+  const gatewayRef = sanitizeHeaderText(order.gateway_reference || '', 80);
+  const cardScheme = sanitizeHeaderText(order.card_scheme || '', 30);
+  const cardPan = sanitizeHeaderText(order.card_pan || '', 30);
+  const totalText = formatMoney(currency, order.total);
+
+  const isCod = order.payment_method === 'cod';
+  const isPaid = paymentStatus.toLowerCase() === 'paid';
+  const paymentBadge = isCod
+    ? `🟠 <b>Cash on Delivery (UAE)</b> · ${escapeHtml(paymentStatus || 'Collect on Delivery')}`
+    : isPaid
+      ? `🟢 <b>PAID ONLINE · N-Genius</b>`
+      : `🟡 <b>N-Genius Online</b>${paymentStatus ? ` (${escapeHtml(paymentStatus)})` : ''}`;
+
+  const addr = order.shipping_address || {};
+  const emirate = sanitizeHeaderText(addr.emirate, 80);
+  const city = sanitizeHeaderText(addr.city, 80);
+  const area = sanitizeHeaderText(addr.area, 80);
+  const street = sanitizeHeaderText(addr.street, 140);
+  const building = sanitizeHeaderText(addr.building, 80);
+  const apartment = sanitizeHeaderText(addr.apartment, 60);
+  const instructions = sanitizeBodyText(addr.delivery_instructions, 200);
+
+  const hasValidCoords =
+    typeof addr.lat === 'number' &&
+    typeof addr.lng === 'number' &&
+    Number.isFinite(addr.lat) &&
+    Number.isFinite(addr.lng) &&
+    Math.abs(addr.lat) <= 90 &&
+    Math.abs(addr.lng) <= 180;
+
+  const divider = '━━━━━━━━━━━━━━━━━━━━';
+  const lines: string[] = [
+    `🐾 <b>NEW PETDROP ORDER ALERT</b>`,
+    `<i>${escapeHtml(formatDubaiTimestamp())} (UAE)</i>`,
+    divider,
+  ];
+
+  if (orderNumber) {
+    lines.push(`🧾 <b>Order ID:</b> <code>${escapeHtml(orderNumber)}</code>`);
+  }
+  lines.push(`💰 <b>Order Total:</b> <b>${escapeHtml(totalText)}</b>`);
+  lines.push(`💳 <b>Payment:</b> ${paymentBadge}`);
+  if (cardScheme || cardPan) {
+    lines.push(`   └ Card: <code>${escapeHtml([cardScheme, cardPan].filter(Boolean).join(' '))}</code>`);
+  }
+  if (gatewayRef) {
+    lines.push(`   └ N-Genius Ref: <code>${escapeHtml(gatewayRef)}</code>`);
+  }
+  lines.push(`🚚 <b>Delivery:</b> ${escapeHtml(formatDeliveryLabel(order.delivery_method))}`);
+  lines.push(`📦 <b>Despatch:</b> ⏳ Waiting for manual courier booking`);
+
+  lines.push('', `👤 <b>CUSTOMER DETAILS</b>`);
+  lines.push(`• <b>Name:</b> ${escapeHtml(customerName)}`);
+  if (customerPhone) {
+    lines.push(`• <b>Phone:</b> <code>${escapeHtml(customerPhone)}</code>`);
+  }
+  if (customerEmail) {
+    lines.push(`• <b>Email:</b> ${escapeHtml(customerEmail)}`);
+  }
+
+  const locationHead = [emirate, city && city !== emirate ? city : '', area]
+    .filter(Boolean)
+    .join(' · ');
+  const locationStreet = [street, building, apartment ? `Apt ${apartment}` : '']
+    .filter(Boolean)
+    .join(', ');
+
+  if (locationHead || locationStreet || instructions || hasValidCoords) {
+    lines.push('', `📍 <b>DELIVERY ADDRESS</b>`);
+    if (locationHead) {
+      lines.push(`• <b>Emirate / Area:</b> ${escapeHtml(locationHead)}`);
+    }
+    if (locationStreet) {
+      lines.push(`• <b>Address:</b> ${escapeHtml(locationStreet)}`);
+    }
+    if (hasValidCoords) {
+      const latStr = Number(addr.lat).toFixed(6);
+      const lngStr = Number(addr.lng).toFixed(6);
+      lines.push(
+        `• <b>GPS Pin:</b> <a href="https://maps.google.com/?q=${latStr},${lngStr}">Open in Google Maps (${latStr}, ${lngStr})</a>`,
+      );
+    }
+    if (instructions) {
+      lines.push(`<blockquote>📝 <b>Delivery Note:</b> ${escapeHtml(instructions)}</blockquote>`);
+    }
+  }
+
+  if (order.requires_prescription) {
+    const rxRef = sanitizeHeaderText(order.prescription_id, 64);
+    lines.push(
+      '',
+      `🩺 <b>VETERINARY PRESCRIPTION REQUIRED</b>${rxRef ? `\n• <b>Rx Ref:</b> <code>${escapeHtml(rxRef)}</code>` : ''}`,
+    );
+  }
+
+  const items = Array.isArray(order.items) ? order.items.slice(0, 50) : [];
+  if (items.length > 0) {
+    const totalUnits = items.reduce(
+      (sum, item) => sum + Math.max(1, Math.min(99, Math.floor(Number(item.quantity) || 1))),
+      0,
+    );
+    lines.push('', `🛒 <b>ORDER ITEMS (${totalUnits} ${totalUnits === 1 ? 'unit' : 'units'})</b>`);
+
+    const maxRenderedItems = 20;
+    const shownItems = items.slice(0, maxRenderedItems);
+    shownItems.forEach((item, idx) => {
+      const qty = Math.max(1, Math.min(99, Math.floor(Number(item.quantity) || 1)));
+      const name = escapeHtml(sanitizeHeaderText(item.name || 'Item', 120));
+      const variant = sanitizeHeaderText(item.variant_label, 60);
+      const sku = sanitizeHeaderText(item.sku, 40);
+      const unitPrice = escapeHtml(formatMoney(currency, item.unit_price));
+      const lineTotal = escapeHtml(formatMoney(currency, item.line_total));
+
+      lines.push(
+        `${idx + 1}. <b>${name}</b>${variant ? ` <i>(${escapeHtml(variant)})</i>` : ''}`,
+      );
+      lines.push(
+        `   ${qty} × ${unitPrice} = <b>${lineTotal}</b>${sku ? ` · <code>${escapeHtml(sku)}</code>` : ''}`,
+      );
+    });
+    if (items.length > maxRenderedItems) {
+      lines.push(`<i>… +${items.length - maxRenderedItems} more items (see PetDrop Admin)</i>`);
+    }
+  }
+
+  if (order.total !== undefined) {
+    lines.push('', `🧮 <b>PAYMENT SUMMARY</b>`);
+    if (order.subtotal !== undefined) {
+      lines.push(`• Subtotal: ${escapeHtml(formatMoney(currency, order.subtotal))}`);
+    }
+    if (Number(order.discount) > 0) {
+      const coupon = sanitizeHeaderText(order.coupon_code, 30);
+      lines.push(
+        `• Discount${coupon ? ` (<code>${escapeHtml(coupon)}</code>)` : ''}: -${escapeHtml(formatMoney(currency, order.discount))}`,
+      );
+    }
+    if (order.shipping_fee !== undefined) {
+      const shippingLabel =
+        Number(order.shipping_fee) === 0
+          ? 'Complimentary'
+          : escapeHtml(formatMoney(currency, order.shipping_fee));
+      lines.push(`• Shipping: ${shippingLabel}`);
+    }
+    if (order.tax !== undefined) {
+      lines.push(`• UAE VAT (5%): ${escapeHtml(formatMoney(currency, order.tax))}`);
+    }
+    lines.push(divider);
+    lines.push(`<b>GRAND TOTAL: ${escapeHtml(totalText)}</b>`);
+  }
+
+  lines.push(
+    '',
+    `⚡ <i>Next step: Book courier shipment and enter the Track ID in PetDrop Admin for Order ${orderNumber ? escapeHtml(orderNumber) : 'tracking'}.</i>`,
+  );
+
+  let htmlMessage = lines.join('\n');
+  if (htmlMessage.length > 3950) {
+    htmlMessage = `${htmlMessage.slice(0, 3850).replace(/<[^>]*$/, '')}\n\n<i>… Message truncated. View full order in PetDrop Admin.</i>`;
+  }
+
+  return {
+    htmlMessage,
+    fallbackText: plainText,
+  };
+}
+
 function getEmailTransportConfig() {
   const smtpHost = (process.env.SMTP_HOST || '').trim();
   const smtpUser = (process.env.SMTP_USER || '').trim();
@@ -399,17 +600,26 @@ export async function sendTelegramOrderMessage(
   chatIdsOrOptions?:
     | string
     | string[]
-    | { chatIds?: string | string[]; additionalChatId?: string },
+    | {
+        chatIds?: string | string[];
+        additionalChatId?: string;
+        parseMode?: 'HTML';
+        fallbackText?: string;
+      },
 ): Promise<TelegramSendResult> {
   const botToken = (process.env.TELEGRAM_BOT_TOKEN || '').trim();
   let overrideIds: string | string[] | undefined;
   let additionalId: string | undefined;
+  let parseMode: 'HTML' | undefined;
+  let fallbackText: string | undefined;
 
   if (typeof chatIdsOrOptions === 'string' || Array.isArray(chatIdsOrOptions)) {
     overrideIds = chatIdsOrOptions;
   } else if (chatIdsOrOptions && typeof chatIdsOrOptions === 'object') {
     overrideIds = chatIdsOrOptions.chatIds;
     additionalId = chatIdsOrOptions.additionalChatId;
+    parseMode = chatIdsOrOptions.parseMode;
+    fallbackText = chatIdsOrOptions.fallbackText;
   }
 
   const chatIds = resolveTelegramChatIds(overrideIds, additionalId);
@@ -427,16 +637,38 @@ export async function sendTelegramOrderMessage(
   const payloadText = text.slice(0, 4000);
   const outcomes = await Promise.allSettled(
     chatIds.map(async (chatId) => {
+      const bodyPayload: Record<string, unknown> = {
+        chat_id: chatId,
+        text: payloadText,
+        disable_web_page_preview: true,
+        ...(parseMode ? { parse_mode: parseMode } : {}),
+      };
+
       const res = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          chat_id: chatId,
-          text: payloadText,
-          disable_web_page_preview: true,
-        }),
+        body: JSON.stringify(bodyPayload),
         signal: AbortSignal.timeout(8000),
       });
+
+      if (!res.ok && parseMode && fallbackText) {
+        // Retry once as plain text if Telegram rejects formatting on an unexpected character
+        const fallbackRes = await fetch(`https://api.telegram.org/bot${botToken}/sendMessage`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            chat_id: chatId,
+            text: fallbackText.slice(0, 4000),
+            disable_web_page_preview: true,
+          }),
+          signal: AbortSignal.timeout(8000),
+        });
+        if (fallbackRes.ok) {
+          return chatId;
+        }
+        throw new Error(`Telegram HTTP ${fallbackRes.status} for chat_id ${chatId}`);
+      }
+
       if (!res.ok) {
         throw new Error(`Telegram HTTP ${res.status} for chat_id ${chatId}`);
       }
@@ -513,10 +745,15 @@ export async function dispatchOrderNotifications(
         })
       : Promise.resolve(false);
 
+  const { htmlMessage: telegramHtmlMessage, fallbackText: telegramFallbackText } =
+    buildTelegramOrderMessage(input);
+
   const sendTelegramPromise = shouldNotifyAdminAndTelegram
-    ? sendTelegramOrderMessage(plainText, {
+    ? sendTelegramOrderMessage(telegramHtmlMessage, {
         chatIds: input.telegramChatIds,
         additionalChatId: input.telegramChatId2,
+        parseMode: 'HTML',
+        fallbackText: telegramFallbackText,
       })
     : Promise.resolve({
         mode: 'not_configured' as const,
@@ -573,3 +810,120 @@ export async function dispatchOrderNotifications(
     telegram_chat_ids: telegramResult.chat_ids,
   };
 }
+
+export interface PrescriptionNotificationPayload {
+  prescription_id: string;
+  pet_name?: string;
+  pet_species?: string;
+  clinic_name?: string;
+  product_name?: string;
+  file_name?: string;
+  file_mime?: string;
+  file_size_bytes?: number;
+  customer_name?: string;
+  customer_email?: string;
+  customer_phone?: string;
+  user_id?: string;
+  order_number?: string;
+}
+
+export function buildTelegramPrescriptionMessage(
+  payload: PrescriptionNotificationPayload,
+): {
+  htmlMessage: string;
+  fallbackText: string;
+} {
+  const rxId = sanitizeHeaderText(payload.prescription_id, 80);
+  const petName = sanitizeHeaderText(payload.pet_name || 'Pet', 80);
+  const species = sanitizeHeaderText(payload.pet_species || 'dog', 40);
+  const clinic = sanitizeHeaderText(payload.clinic_name || '', 120);
+  const productName = sanitizeHeaderText(payload.product_name || '', 120);
+  const fileName = sanitizeHeaderText(payload.file_name || 'prescription_document', 140);
+  const fileMime = sanitizeHeaderText(payload.file_mime || 'file', 60);
+  const customerName = sanitizeHeaderText(payload.customer_name || 'PetDrop Customer', 100);
+  const customerEmail = sanitizeHeaderText(payload.customer_email || '—', 120);
+  const customerPhone = sanitizeHeaderText(payload.customer_phone || '', 40);
+  const userId = sanitizeHeaderText(payload.user_id || '', 80);
+  const orderNumber = sanitizeHeaderText(payload.order_number || '', 40);
+
+  const fileSizeKb =
+    typeof payload.file_size_bytes === 'number' && payload.file_size_bytes > 0
+      ? `${Math.round(payload.file_size_bytes / 1024)} KB`
+      : '';
+
+  const divider = '━━━━━━━━━━━━━━━━━━━━';
+  const htmlLines: string[] = [
+    `🩺 <b>NEW VETERINARY PRESCRIPTION UPLOADED</b>`,
+    `<i>${escapeHtml(formatDubaiTimestamp())} (UAE)</i>`,
+    divider,
+    `📋 <b>Prescription ID:</b> <code>${escapeHtml(rxId)}</code>`,
+    `🐾 <b>Pet Name:</b> <b>${escapeHtml(petName)}</b> <i>(${escapeHtml(species)})</i>`,
+  ];
+
+  if (clinic) {
+    htmlLines.push(`🏥 <b>Veterinary Clinic:</b> ${escapeHtml(clinic)}`);
+  }
+  if (productName) {
+    htmlLines.push(`💊 <b>Required For:</b> <b>${escapeHtml(productName)}</b>`);
+  }
+  if (orderNumber) {
+    htmlLines.push(`🧾 <b>Associated Order:</b> <code>${escapeHtml(orderNumber)}</code>`);
+  }
+
+  htmlLines.push(
+    `📄 <b>File:</b> <code>${escapeHtml(fileName)}</code> (${escapeHtml(fileMime)}${fileSizeKb ? ` · ${escapeHtml(fileSizeKb)}` : ''})`,
+  );
+
+  htmlLines.push('', `👤 <b>CUSTOMER DETAILS</b>`);
+  htmlLines.push(`• <b>Name:</b> ${escapeHtml(customerName)}`);
+  if (customerEmail && customerEmail !== '—') {
+    htmlLines.push(`• <b>Email:</b> ${escapeHtml(customerEmail)}`);
+  }
+  if (customerPhone) {
+    htmlLines.push(`• <b>Phone:</b> <code>${escapeHtml(customerPhone)}</code>`);
+  }
+  if (userId) {
+    htmlLines.push(`• <b>User UID:</b> <code>${escapeHtml(userId)}</code>`);
+  }
+
+  htmlLines.push(
+    divider,
+    `⚡ <i>Action required: Open PetDrop Admin &rarr; Prescriptions to review and approve/reject this prescription.</i>`,
+  );
+
+  const plainLines: string[] = [
+    `NEW VETERINARY PRESCRIPTION UPLOADED`,
+    `Date: ${formatDubaiTimestamp()} (UAE)`,
+    `Prescription ID: ${rxId}`,
+    `Pet: ${petName} (${species})`,
+  ];
+  if (clinic) plainLines.push(`Clinic: ${clinic}`);
+  if (productName) plainLines.push(`Product: ${productName}`);
+  if (orderNumber) plainLines.push(`Order: ${orderNumber}`);
+  plainLines.push(`File: ${fileName} (${fileMime}${fileSizeKb ? `, ${fileSizeKb}` : ''})`);
+  plainLines.push(`Customer: ${customerName} | ${customerEmail}${customerPhone ? ` | ${customerPhone}` : ''}`);
+  if (userId) plainLines.push(`UID: ${userId}`);
+  plainLines.push(`Action required: Review in PetDrop Admin -> Prescriptions queue.`);
+
+  return {
+    htmlMessage: htmlLines.join('\n'),
+    fallbackText: plainLines.join('\n'),
+  };
+}
+
+export async function sendTelegramPrescriptionAlert(
+  payload: PrescriptionNotificationPayload,
+  options?: {
+    chatIds?: string | string[];
+    additionalChatId?: string;
+  },
+): Promise<TelegramSendResult> {
+  const { htmlMessage, fallbackText } = buildTelegramPrescriptionMessage(payload);
+  return sendTelegramOrderMessage(htmlMessage, {
+    chatIds: options?.chatIds,
+    additionalChatId: options?.additionalChatId,
+    parseMode: 'HTML',
+    fallbackText,
+  });
+}
+

@@ -22,12 +22,10 @@ import { AdminPrescriptionsQueue } from '../components/admin/AdminPrescriptionsQ
 import { AdminShowcaseCardsPanel } from '../components/admin/AdminShowcaseCardsPanel';
 import { AdminStarterBundlesPanel } from '../components/admin/AdminStarterBundlesPanel';
 import { ProductCategoriesSelector } from '../components/admin/ProductCategoriesSelector';
-import {
-  ProductSpecificationsEditor,
-  specRecordToRows,
-  specRowsToRecord,
-} from '../components/admin/ProductSpecificationsEditor';
+import { ProductSpecificationsEditor, specRecordToRows, specRowsToRecord } from '../components/admin/ProductSpecificationsEditor';
+import { ProductVariantsManager } from '../components/admin/ProductVariantsManager';
 import { TrustedBrandsCarousel } from '../components/common/TrustedBrandsCarousel';
+import { CategoryProductsTrack } from '../components/home/CategoryProductsTrack';
 import { CategoryShowcaseCards } from '../components/home/CategoryShowcaseCards';
 import { ProductCard } from '../components/products/ProductCard';
 import { HomePage } from '../pages/HomePage';
@@ -38,14 +36,30 @@ import { isSupportedImageCandidate, prepareImageForUpload } from '../utils/image
 import { DeliveryTrackingCard } from '../components/orders/DeliveryTrackingCard';
 import {
   buildOrderNotificationContent,
+  buildTelegramOrderMessage,
+  buildTelegramPrescriptionMessage,
   dispatchOrderNotifications,
   resolveTelegramChatIds,
   sendTelegramOrderMessage,
+  sendTelegramPrescriptionAlert,
 } from '../server/orderNotifications';
 import {
   isValidTrackingNumber,
   parseMaxExTrackingHtml,
 } from '../server/maxexTracking';
+import {
+  convertSandboxAmount,
+  createNGeniusSandboxOrder,
+  fetchNGeniusAccessToken,
+  fetchNGeniusSession,
+  fromMinorUnits,
+  getNGeniusConfig,
+  getNGeniusSandboxOrderStatus,
+  isValidNGeniusOrderRef,
+  mapNGeniusStateToPetDropStatus,
+  sanitizeNGeniusApiBase,
+  toMinorUnits,
+} from '../server/ngeniusGateway';
 import { createApp } from '../../server';
 
 beforeAll(() => {
@@ -117,7 +131,7 @@ describe('PetDrop Storefront UI', () => {
     // Weekly deals countdown & Starter Bundles & Track Order & Birthday Club
     expect(screen.getByTestId('weekly-deals-countdown')).toBeInTheDocument();
     expect(screen.getByText(/Puppy Starter Kit/i)).toBeInTheDocument();
-    expect(screen.getByLabelText(/Enter Order Number/i)).toBeInTheDocument();
+    expect(screen.getByLabelText(/Enter PetDrop Order ID/i)).toBeInTheDocument();
     expect(screen.getByLabelText(/Email address for Pet Birthday Club/i)).toBeInTheDocument();
   });
 
@@ -858,7 +872,10 @@ describe('PetDrop Express API Security & Endpoints', () => {
     process.env.TELEGRAM_CHAT_ID = '111222333';
     process.env.TELEGRAM_CHAT_ID_2 = '444555666';
 
-    const recordedCalls: { url: string; body: { chat_id?: string; text?: string } }[] = [];
+    const recordedCalls: {
+      url: string;
+      body: { chat_id?: string; text?: string; parse_mode?: string };
+    }[] = [];
     const fetchMock = vi.fn().mockImplementation(async (url: string, init?: RequestInit) => {
       recordedCalls.push({
         url,
@@ -869,6 +886,56 @@ describe('PetDrop Express API Security & Endpoints', () => {
     globalThis.fetch = fetchMock as unknown as typeof fetch;
 
     try {
+      const telegramMsg = buildTelegramOrderMessage({
+        authenticatedEmail: 'buyer2@example.com',
+        isAdmin: false,
+        defaultAdminEmail: 'naeemkk10000@gmail.com',
+        order: {
+          order_number: 'PD-999888',
+          customer_name: 'Rashid <Admin>',
+          customer_email: 'buyer2@example.com',
+          customer_phone: '+971550000000',
+          delivery_method: 'express',
+          payment_method: 'card_gateway',
+          payment_status: 'Paid',
+          gateway_reference: 'NG-REF-777',
+          card_scheme: 'VISA',
+          card_pan: '411111******1111',
+          shipping_address: {
+            emirate: 'Dubai',
+            city: 'Dubai',
+            area: 'Jumeirah 1',
+            street: 'Villa 14, Al Wasl Rd',
+            delivery_instructions: 'Leave at reception & call',
+            lat: 25.2241,
+            lng: 55.2584,
+          },
+          items: [
+            {
+              name: 'Salmon & Oat Formula',
+              variant_label: '2 kg',
+              sku: 'DOG-SAL-2KG',
+              quantity: 2,
+              unit_price: 200,
+              line_total: 400,
+            },
+          ],
+          subtotal: 400,
+          discount: 0,
+          shipping_fee: 30,
+          tax: 20,
+          total: 450,
+          currency: 'AED',
+        },
+      });
+      expect(telegramMsg.htmlMessage).toContain('<b>NEW PETDROP ORDER ALERT</b>');
+      expect(telegramMsg.htmlMessage).toContain('<code>PD-999888</code>');
+      expect(telegramMsg.htmlMessage).toContain('PAID ONLINE · N-Genius');
+      expect(telegramMsg.htmlMessage).toContain('Rashid &lt;Admin&gt;');
+      expect(telegramMsg.htmlMessage).toContain('Leave at reception &amp; call');
+      expect(telegramMsg.htmlMessage).toContain('https://maps.google.com/?q=25.224100,55.258400');
+      expect(telegramMsg.htmlMessage).toContain('<b>GRAND TOTAL: AED 450.00</b>');
+
       const result = await dispatchOrderNotifications({
         authenticatedEmail: 'buyer2@example.com',
         isAdmin: false,
@@ -882,6 +949,7 @@ describe('PetDrop Express API Security & Endpoints', () => {
           customer_phone: '+971550000000',
           delivery_method: 'express',
           payment_method: 'card_gateway',
+          payment_status: 'Paid',
           total: 450.0,
           currency: 'AED',
         },
@@ -893,11 +961,13 @@ describe('PetDrop Express API Security & Endpoints', () => {
       expect(result.telegram_total_recipients).toBe(2);
       expect(result.telegram_chat_ids).toEqual(expect.arrayContaining(['111222333', '444555666']));
 
-      // Verify two HTTP calls were made to Telegram Bot API with the respective chat_ids
+      // Verify two HTTP calls were made to Telegram Bot API with HTML parse_mode and structured layout
       expect(fetchMock).toHaveBeenCalledTimes(2);
       const chatIdsSent = recordedCalls.map((c) => c.body?.chat_id);
       expect(chatIdsSent).toContain('111222333');
       expect(chatIdsSent).toContain('444555666');
+      expect(recordedCalls[0]?.body?.parse_mode).toBe('HTML');
+      expect(recordedCalls[0]?.body?.text).toContain('<code>PD-999888</code>');
 
       // Also verify comma-separated format in TELEGRAM_CHAT_ID
       process.env.TELEGRAM_CHAT_ID = '777111, 888222';
@@ -1577,6 +1647,114 @@ describe('Checkout Phone & Address Verification + Reverse Geocode Security', () 
     );
   });
 
+  it('renders category banners with downside horizontal scroll product tracks for each category without going inside', () => {
+    const queryClient = new QueryClient({
+      defaultOptions: { queries: { retry: false } },
+    });
+
+    render(
+      <QueryClientProvider client={queryClient}>
+        <StoreProvider>
+          <MemoryRouter>
+            <HomePage />
+          </MemoryRouter>
+        </StoreProvider>
+      </QueryClientProvider>,
+    );
+
+    const catList = screen.getByTestId('shop-by-category-list');
+    // Verify category row has both the banner and the downside horizontal product track
+    const dogFoodRow = within(catList).getByTestId('category-row-cat-dog-food');
+    expect(dogFoodRow).toBeInTheDocument();
+
+    const dogFoodTrack = within(dogFoodRow).getByTestId('category-products-track-cat-dog-food');
+    expect(dogFoodTrack).toBeInTheDocument();
+    expect(dogFoodTrack.className).toContain('overflow-x-auto');
+    expect(dogFoodTrack.className).toContain('flex');
+
+    // Products belonging to Dog Food are displayed directly downside
+    expect(within(dogFoodTrack).getByText(/Wild Salmon & Sweet Potato Adult Dog Formula/i)).toBeInTheDocument();
+
+    // Check next category: Pet Medicines with downside product track
+    const medRow = within(catList).getByTestId('category-row-cat-medicines');
+    const medTrack = within(medRow).getByTestId('category-products-track-cat-medicines');
+    expect(medTrack).toBeInTheDocument();
+    expect(within(medTrack).getByText(/Broad-Spectrum Ectoparasite Chewable Tablets/i)).toBeInTheDocument();
+
+    // Check accessories category with multiple products and scroll controls
+    const accRow = within(catList).getByTestId('category-row-cat-accessories');
+    const accTrack = within(accRow).getByTestId('category-products-track-cat-accessories');
+    expect(accTrack).toBeInTheDocument();
+    const scrollLeftBtn = within(accRow).getByRole('button', { name: /Scroll Accessories products left/i });
+    const scrollRightBtn = within(accRow).getByRole('button', { name: /Scroll Accessories products right/i });
+    expect(scrollLeftBtn).toBeInTheDocument();
+    expect(scrollRightBtn).toBeInTheDocument();
+    fireEvent.click(scrollRightBtn);
+    fireEvent.click(scrollLeftBtn);
+  });
+
+  it('auto-scrolls category horizontal product track every 3 seconds and pauses on hover', () => {
+    vi.useFakeTimers();
+    try {
+      const queryClient = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      const mockCategory = SEED_CATEGORIES[7]; // Accessories (3 products)
+      const mockProducts = SEED_PRODUCTS.filter(
+        (p) => p.category_id === 'cat-accessories' || p.category_ids?.includes('cat-accessories'),
+      );
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <StoreProvider>
+            <MemoryRouter>
+              <CategoryProductsTrack
+                category={mockCategory}
+                products={mockProducts}
+                autoScrollSeconds={3}
+              />
+            </MemoryRouter>
+          </StoreProvider>
+        </QueryClientProvider>,
+      );
+
+      const track = screen.getByTestId(`category-products-track-${mockCategory.id}`);
+      expect(track).toBeInTheDocument();
+
+      // Mock scroll dimensions in test environment
+      Object.defineProperty(track, 'scrollWidth', { value: 1200, configurable: true, writable: true });
+      Object.defineProperty(track, 'clientWidth', { value: 400, configurable: true, writable: true });
+      track.scrollLeft = 0;
+
+      // Advance by 3 seconds
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+      // Should have scrolled right
+      expect(track.scrollLeft).toBeGreaterThan(0);
+
+      // Pause on hover
+      const initialScroll = track.scrollLeft;
+      const trackContainer = screen.getByTestId(`category-products-container-${mockCategory.id}`);
+      fireEvent.mouseEnter(trackContainer);
+
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+      // Remains paused
+      expect(track.scrollLeft).toBe(initialScroll);
+
+      // Mouse leave resumes
+      fireEvent.mouseLeave(trackContainer);
+      act(() => {
+        vi.advanceTimersByTime(3000);
+      });
+      expect(track.scrollLeft).toBeGreaterThan(initialScroll);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it('allows creating and customizing Shop by Category card appearance in AdminCategoriesPanel', async () => {
     const onSaveCategory = vi.fn().mockResolvedValue(undefined);
     const onDeleteCategory = vi.fn().mockResolvedValue(undefined);
@@ -1861,61 +2039,121 @@ describe('Checkout Phone & Address Verification + Reverse Geocode Security', () 
     expect(notFound.history).toHaveLength(0);
   });
 
-  it('fetches and displays live Max Express delivery details in DeliveryTrackingCard and allows saving tracking ID in AdminOrdersPanel', async () => {
-    const fetchSpy = vi.spyOn(globalThis, 'fetch').mockResolvedValueOnce(
-      new Response(
-        JSON.stringify({
-          found: true,
-          courier: 'Max Express Courier Services LLC',
-          courierUrl: 'https://maxexuae.com/tracking/',
-          trackingNumber: '5873378',
-          steps: [
-            { label: 'Submitted / Collected', status: 'complete' },
-            { label: 'Processing', status: 'complete' },
-            { label: 'In Transit', status: 'complete' },
-            { label: 'Delivered', status: 'complete' },
-          ],
-          summary: {
-            fromLocation: 'Sharjah',
-            fromCountry: 'United Arab Emirates',
-            toLocation: 'Dubai',
-            toCountry: 'United Arab Emirates',
-            currentStatus: 'Delivered',
-            currentActivity: 'Delivered On: 05/12/2026 6:35 PM',
-          },
-          history: [
-            {
-              date: '05 Dec 2026',
-              time: '06:35 PM',
-              location: 'Dubai',
-              activity: 'Delivered, Received By SSF',
+  it('enforces Order-ID-only tracking in DeliveryTrackingCard (Incorrect Order ID, Waiting for Despatch, and Dispatched without leaking Track ID) and allows saving tracking ID in AdminOrdersPanel', async () => {
+    const fetchSpy = vi
+      .spyOn(globalThis, 'fetch')
+      // 1st call: raw courier Track ID rejected with Incorrect Order ID
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            error: 'incorrect_order_id',
+            found: false,
+            status: 'invalid',
+            orderNumber: '5873378',
+            message: 'Incorrect Order ID. Please enter a valid PetDrop Order ID (e.g. PD-123456).',
+            steps: [],
+            history: [],
+            fetchedAt: '2026-12-05T18:35:00.000Z',
+          }),
+          { status: 404, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      // 2nd call: valid Order ID before manual courier registration -> Waiting for Despatch
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            found: true,
+            status: 'waiting_for_dispatch',
+            orderNumber: 'PD-90123',
+            orderStatus: 'Pending',
+            courier: 'Max Express UAE (Manual Despatch)',
+            message: 'Waiting for despatch — your order is confirmed and courier tracking will appear once our team manually registers it with the courier.',
+            steps: [
+              { label: 'Order Placed', status: 'complete' },
+              { label: 'Waiting for Despatch', status: 'active' },
+              { label: 'In Transit', status: 'pending' },
+              { label: 'Delivered', status: 'pending' },
+            ],
+            history: [],
+            fetchedAt: '2026-12-05T18:36:00.000Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      )
+      // 3rd call: valid Order ID after admin assigns Track ID -> live MaxEx updates shown under Order ID only
+      .mockResolvedValueOnce(
+        new Response(
+          JSON.stringify({
+            found: true,
+            status: 'dispatched',
+            orderNumber: 'PD-90123',
+            orderStatus: 'Shipped',
+            courier: 'Max Express Courier Services LLC',
+            steps: [
+              { label: 'Submitted / Collected', status: 'complete' },
+              { label: 'Processing', status: 'complete' },
+              { label: 'In Transit', status: 'complete' },
+              { label: 'Delivered', status: 'complete' },
+            ],
+            summary: {
+              fromLocation: 'Sharjah',
+              fromCountry: 'United Arab Emirates',
+              toLocation: 'Dubai',
+              toCountry: 'United Arab Emirates',
+              currentStatus: 'Delivered',
+              currentActivity: 'Delivered On: 05/12/2026 6:35 PM',
             },
-          ],
-          fetchedAt: '2026-12-05T18:40:00.000Z',
-        }),
-        { status: 200, headers: { 'Content-Type': 'application/json' } },
-      ),
-    );
+            history: [
+              {
+                date: '05 Dec 2026',
+                time: '06:35 PM',
+                location: 'Dubai',
+                activity: 'Delivered, Received By SSF',
+              },
+            ],
+            fetchedAt: '2026-12-05T18:40:00.000Z',
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } },
+        ),
+      );
 
     try {
       const { unmount } = render(<DeliveryTrackingCard />);
-      fireEvent.change(screen.getByLabelText(/Max Express Tracking Number/i), {
-        target: { value: '5873378' },
-      });
-      await act(async () => {
-        fireEvent.click(screen.getByRole('button', { name: /Track Now/i }));
-      });
+      const input = screen.getByLabelText(/PetDrop Order ID/i);
+      const trackBtn = screen.getByRole('button', { name: /Track Now/i });
 
+      // Searching raw Track ID must show Incorrect Order ID
+      fireEvent.change(input, { target: { value: '5873378' } });
+      await act(async () => {
+        fireEvent.click(trackBtn);
+      });
       expect(fetchSpy).toHaveBeenCalledWith(
-        '/api/v1/tracking/maxex/',
+        '/api/v1/tracking/order/',
         expect.objectContaining({
           method: 'POST',
-          body: JSON.stringify({ tracking_number: '5873378' }),
+          body: JSON.stringify({ order_id: '5873378' }),
         }),
       );
-      expect(screen.getByText(/Tracking Number: 5873378/i)).toBeInTheDocument();
+      expect(screen.getByTestId('invalid-order-id-alert')).toHaveTextContent(/Incorrect Order ID/i);
+
+      // Searching Order ID before dispatch shows Waiting for Despatch
+      fireEvent.change(input, { target: { value: 'PD-90123' } });
+      await act(async () => {
+        fireEvent.click(trackBtn);
+      });
+      expect(screen.getByTestId('waiting-for-dispatch-result')).toHaveTextContent(
+        /Waiting for Despatch/i,
+      );
+      expect(screen.getByText(/Order ID: PD-90123/i)).toBeInTheDocument();
+
+      // Searching Order ID after dispatch shows live courier scan history WITHOUT exposing Track ID 5873378
+      await act(async () => {
+        fireEvent.click(screen.getByRole('button', { name: /Refresh Status/i }));
+      });
+      expect(screen.getByText(/Order ID: PD-90123/i)).toBeInTheDocument();
       expect(screen.getByText('Sharjah')).toBeInTheDocument();
       expect(screen.getByText('Delivered, Received By SSF')).toBeInTheDocument();
+      expect(screen.queryByText(/5873378/)).not.toBeInTheDocument();
       unmount();
     } finally {
       fetchSpy.mockRestore();
@@ -1957,7 +2195,7 @@ describe('Checkout Phone & Address Verification + Reverse Geocode Security', () 
       total: 141,
       currency: 'AED',
       payment_status: 'Pending' as const,
-      order_status: 'Shipped' as const,
+      order_status: 'Pending' as const,
       prescription_status: 'Not Required' as const,
       server_signature: 'sig_901234567890abcd',
       timeline: [],
@@ -1973,6 +2211,8 @@ describe('Checkout Phone & Address Verification + Reverse Geocode Security', () 
         onUpdateTracking={onUpdateTracking}
       />,
     );
+
+    expect(screen.getByText(/Waiting for despatch/i)).toBeInTheDocument();
 
     fireEvent.click(screen.getByRole('button', { name: /View Details/i }));
     const dialog = screen.getByRole('dialog');
@@ -2100,5 +2340,737 @@ describe('Checkout Phone & Address Verification + Reverse Geocode Security', () 
     expect(onBulkRestock.mock.calls[0][0]).toHaveLength(2);
     expect(onBulkRestock.mock.calls[0][0][0].addUnits).toBe(20);
   });
+
+  it('validates N-Genius Sandbox URLs, minor units, state mapping, order creation, and order status lookup', async () => {
+    expect(sanitizeNGeniusApiBase('https://api-gateway.ngenius-payments.com/')).toBe(
+      'https://api-gateway.ngenius-payments.com',
+    );
+    expect(sanitizeNGeniusApiBase('https://api-gateway.sandbox.ngenius-payments.com/')).toBe(
+      'https://api-gateway.sandbox.ngenius-payments.com',
+    );
+    // Reject portal UI host, arbitrary non-N-Genius hosts, and insecure schemes
+    expect(sanitizeNGeniusApiBase('https://portal.sandbox.ngenius-payments.com')).toBe(
+      'https://api-gateway.ngenius-payments.com',
+    );
+    expect(sanitizeNGeniusApiBase('https://portal.sandbox.ngenius-payments.com', 'sandbox')).toBe(
+      'https://api-gateway.sandbox.ngenius-payments.com',
+    );
+    expect(sanitizeNGeniusApiBase('http://169.254.169.254/latest')).toBe(
+      'https://api-gateway.ngenius-payments.com',
+    );
+    expect(sanitizeNGeniusApiBase('https://evil.example.com')).toBe(
+      'https://api-gateway.ngenius-payments.com',
+    );
+
+    expect(toMinorUnits(149.95, 'AED')).toBe(14995);
+    expect(toMinorUnits(12.345, 'KWD')).toBe(12345);
+    expect(isValidNGeniusOrderRef('f99e8d20-1234-4abc-9def-0123456789ab')).toBe(true);
+    expect(isValidNGeniusOrderRef('../bad/ref')).toBe(false);
+
+    expect(mapNGeniusStateToPetDropStatus('PURCHASED')).toBe('Paid');
+    expect(mapNGeniusStateToPetDropStatus('CAPTURED')).toBe('Paid');
+    expect(mapNGeniusStateToPetDropStatus('DECLINED')).toBe('Failed');
+    expect(mapNGeniusStateToPetDropStatus('CANCELLED')).toBe('Failed');
+    expect(mapNGeniusStateToPetDropStatus('REFUNDED')).toBe('Refunded');
+    expect(mapNGeniusStateToPetDropStatus('STARTED')).toBe('Awaiting Payment');
+
+    const prevApiKey = process.env.NGENIUS_API_KEY;
+    const prevOutletRef = process.env.NGENIUS_OUTLET_REF;
+    const prevRealm = process.env.NGENIUS_REALM_NAME;
+    const prevBase = process.env.NGENIUS_API_BASE;
+
+    const mockFetch = vi.fn()
+      // 1. Access token exchange
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ access_token: 'tok_sandbox_123' }),
+      })
+      // 2. Create N-Genius order
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          reference: 'ng_ord_ref_123',
+          state: 'STARTED',
+          amount: { currencyCode: 'AED', value: 19425 },
+          _links: {
+            payment: {
+              href: 'https://paypage.sandbox.ngenius-payments.com/?code=abc123',
+            },
+          },
+        }),
+      })
+      // 3. Access token exchange for status lookup
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({ access_token: 'tok_sandbox_456' }),
+      })
+      // 4. Get order status
+      .mockResolvedValueOnce({
+        ok: true,
+        json: async () => ({
+          reference: 'ng_ord_ref_123',
+          amount: { currencyCode: 'AED', value: 19425 },
+          _embedded: {
+            payment: [
+              {
+                reference: 'ng_pay_ref_1',
+                state: 'PURCHASED',
+                paymentMethod: { name: 'VISA', pan: '411111******1111' },
+                authResponse: { resultMessage: 'Authorised', success: true },
+              },
+            ],
+          },
+        }),
+      });
+
+    const originalFetch = globalThis.fetch;
+    globalThis.fetch = mockFetch as unknown as typeof fetch;
+
+    try {
+      const testConfig = {
+        apiBase: 'https://api-gateway.sandbox.ngenius-payments.com',
+        apiKey: 'ZmFrZV9hcGlfa2V5',
+        outletRef: 'outlet_sandbox_1234',
+        realmName: '',
+        action: 'SALE' as const,
+        hasApiKey: true,
+        hasOutletRef: true,
+        isConfigured: true,
+        sandboxMode: true,
+      };
+
+      const created = await createNGeniusSandboxOrder(
+        {
+          orderNumber: 'PD-554433',
+          amount: 194.25,
+          currency: 'AED',
+          customerEmail: 'buyer@petdrop.ae',
+          redirectUrl: 'https://petdrop.ae/checkout?payment_return=ngenius',
+          cancelUrl: 'https://petdrop.ae/checkout?payment_return=cancelled',
+        },
+        testConfig,
+      );
+
+      expect(created.orderReference).toBe('ng_ord_ref_123');
+      expect(created.paymentUrl).toBe('https://paypage.sandbox.ngenius-payments.com/?code=abc123');
+      expect(created.mappedStatus).toBe('Awaiting Payment');
+      expect(mockFetch).toHaveBeenNthCalledWith(
+        1,
+        'https://api-gateway.sandbox.ngenius-payments.com/identity/auth/access-token',
+        expect.objectContaining({
+          method: 'POST',
+          headers: expect.objectContaining({
+            Authorization: 'Basic ZmFrZV9hcGlfa2V5',
+          }),
+        }),
+      );
+      expect(mockFetch).toHaveBeenNthCalledWith(
+        2,
+        'https://api-gateway.sandbox.ngenius-payments.com/transactions/outlets/outlet_sandbox_1234/orders',
+        expect.objectContaining({
+          method: 'POST',
+          headers: expect.objectContaining({
+            Authorization: 'Bearer tok_sandbox_123',
+          }),
+        }),
+      );
+
+      const status = await getNGeniusSandboxOrderStatus('ng_ord_ref_123', testConfig);
+      expect(status.state).toBe('PURCHASED');
+      expect(status.mappedStatus).toBe('Paid');
+      expect(status.cardScheme).toBe('VISA');
+      expect(status.cardPan).toBe('411111******1111');
+
+      // Verify Live defaults ignore unwanted legacy env vars and validate key/outlet formats
+      process.env.NGENIUS_REALM_NAME = 'ni';
+      process.env.NGENIUS_API_BASE = 'https://api-gateway.sandbox.ngenius-payments.com';
+      process.env.NGENIUS_ENV = 'sandbox';
+      process.env.NGENIUS_API_KEY = 'f99e8d20-1234-4abc-9def-0123456789ab';
+      process.env.NGENIUS_OUTLET_REF = '2275016560';
+      const uuidWarnCfg = getNGeniusConfig();
+      expect(uuidWarnCfg.apiBase).toBe('https://api-gateway.ngenius-payments.com');
+      expect(uuidWarnCfg.sandboxMode).toBe(false);
+      expect(uuidWarnCfg.realmName).toBe('networkinternational');
+      expect(uuidWarnCfg.isConfigured).toBe(false);
+      expect(uuidWarnCfg.hasApiKey).toBe(false);
+      expect(uuidWarnCfg.unusedEnvVars).toEqual(
+        expect.arrayContaining(['NGENIUS_ENV', 'NGENIUS_API_BASE', 'NGENIUS_REALM_NAME']),
+      );
+
+      process.env.NGENIUS_API_KEY = 'outlet-uuid-match-1234';
+      process.env.NGENIUS_OUTLET_REF = 'outlet-uuid-match-1234';
+      const sameValCfg = getNGeniusConfig();
+      expect(sameValCfg.isConfigured).toBe(false);
+      expect(sameValCfg.apiKeyFormatWarning).toMatch(/identical/i);
+
+      process.env.NGENIUS_API_KEY = '  Basic "clientId123:clientSecret456"\n';
+      const encodedCfg = getNGeniusConfig();
+      expect(encodedCfg.apiKey).toBe(
+        Buffer.from('clientId123:clientSecret456', 'utf8').toString('base64'),
+      );
+
+      // Verify fallback retry across realms + KSA host, and session apiBase propagation
+      const retryFetch = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 404,
+          text: async () => JSON.stringify({ errors: [{ errorCode: 'notFound', message: 'Realm not found' }] }),
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 400,
+          text: async () => JSON.stringify({ errors: [{ errorCode: 'badTokenRequest', message: 'Bad token request' }] }),
+        })
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 400,
+          text: async () => JSON.stringify({ errors: [{ errorCode: 'badTokenRequest', message: 'Bad token request' }] }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ access_token: 'tok_ksa_ok' }),
+        });
+      globalThis.fetch = retryFetch as unknown as typeof fetch;
+      const session = await fetchNGeniusSession({
+        ...testConfig,
+        realmName: 'ni',
+      });
+      expect(session.accessToken).toBe('tok_ksa_ok');
+      expect(session.apiBase).toBe('https://api-gateway.sandbox.ksa.ngenius-payments.com');
+      expect(retryFetch).toHaveBeenCalledTimes(4);
+
+      // Verify when all attempts fail, primary error is preserved (not overwritten by fallback)
+      const failAllFetch = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 400,
+          text: async () => JSON.stringify({ errors: [{ errorCode: 'badTokenRequest', message: 'Bad token request' }] }),
+        })
+        .mockResolvedValue({
+          ok: false,
+          status: 404,
+          text: async () => JSON.stringify({ errors: [{ errorCode: 'notFound', message: 'Fallback 404' }] }),
+        });
+      globalThis.fetch = failAllFetch as unknown as typeof fetch;
+      await expect(
+        fetchNGeniusAccessToken({
+          ...testConfig,
+          realmName: 'ni',
+          apiKeyFormatWarning: 'NGENIUS_API_KEY looks like a UUID.',
+        }),
+      ).rejects.toThrow(/HTTP 400.*\[badTokenRequest\].*NGENIUS_API_KEY looks like a UUID/);
+
+      // Verify Sandbox currency/action fallback when AED returns 422 noPaymentMethodsAvailableForCurrency
+      expect(fromMinorUnits(19425, 'AED')).toBe(194.25);
+      expect(convertSandboxAmount(367.25, 'AED', 'USD')).toBeCloseTo(100, 1);
+
+      const currencyFallbackFetch = vi
+        .fn()
+        // 1. Token exchange
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ access_token: 'tok_currency_test' }),
+        })
+        // 2. AED SALE -> 422 noPaymentMethodsAvailableForCurrency
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 422,
+          text: async () =>
+            JSON.stringify({
+              errors: [
+                {
+                  errorCode: 'noPaymentMethodsAvailableForCurrency',
+                  message: 'No payment method available for currency',
+                },
+              ],
+            }),
+        })
+        // 3. AED PURCHASE -> 422 noPaymentMethodsAvailableForCurrency
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 422,
+          text: async () =>
+            JSON.stringify({
+              errors: [
+                {
+                  errorCode: 'noPaymentMethodsAvailableForCurrency',
+                  message: 'No payment method available for currency',
+                },
+              ],
+            }),
+        })
+        // 4. USD SALE -> succeeds!
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            reference: 'ng_usd_fallback_1',
+            state: 'STARTED',
+            amount: { currencyCode: 'USD', value: 5289 },
+            _links: {
+              payment: {
+                href: 'https://paypage.sandbox.ngenius-payments.com/?code=usd_ok',
+              },
+            },
+          }),
+        });
+      globalThis.fetch = currencyFallbackFetch as unknown as typeof fetch;
+      const usdFallbackOrder = await createNGeniusSandboxOrder(
+        {
+          orderNumber: 'PD-998877',
+          amount: 194.25,
+          currency: 'AED',
+          redirectUrl: 'https://petdrop.ae/checkout?payment_return=ngenius',
+        },
+        testConfig,
+      );
+      expect(usdFallbackOrder.orderReference).toBe('ng_usd_fallback_1');
+      expect(usdFallbackOrder.currency).toBe('USD');
+      expect(usdFallbackOrder.paymentUrl).toBe(
+        'https://paypage.sandbox.ngenius-payments.com/?code=usd_ok',
+      );
+      expect(currencyFallbackFetch).toHaveBeenCalledTimes(4);
+
+      // Verify when all currency fallbacks fail, primary 422 error + portal guidance are preserved
+      const currencyFailAllFetch = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ access_token: 'tok_currency_fail' }),
+        })
+        .mockResolvedValue({
+          ok: false,
+          status: 422,
+          text: async () =>
+            JSON.stringify({
+              errors: [
+                {
+                  errorCode: 'noPaymentMethodsAvailableForCurrency',
+                  message: 'No payment method available for currency',
+                },
+              ],
+            }),
+        });
+      globalThis.fetch = currencyFailAllFetch as unknown as typeof fetch;
+      // Verify Sandbox currency/action fallback throws 422 with portal guidance when all fail
+      await expect(
+        createNGeniusSandboxOrder(
+          {
+            orderNumber: 'PD-998878',
+            amount: 194.25,
+            currency: 'AED',
+            redirectUrl: 'https://petdrop.ae/checkout?payment_return=ngenius',
+          },
+          testConfig,
+        ),
+      ).rejects.toThrow(/HTTP 422.*\[noPaymentMethodsAvailableForCurrency\].*Ecommerce AED/i);
+
+      // Verify Live config creates live payment link without converting AED, using realm 'networkinternational'
+      const liveFetch = vi
+        .fn()
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({ access_token: 'tok_live_123' }),
+        })
+        // First order attempt with SALE returns 422 -> automatically falls back to AUTH
+        .mockResolvedValueOnce({
+          ok: false,
+          status: 422,
+          text: async () => JSON.stringify({ errors: [{ errorCode: 'actionNotAllowed', message: 'SALE not allowed' }] }),
+        })
+        .mockResolvedValueOnce({
+          ok: true,
+          json: async () => ({
+            reference: 'ng_live_ord_1',
+            state: 'STARTED',
+            amount: { currencyCode: 'AED', value: 19425 },
+            _links: {
+              'cnp:payment-link': {
+                href: 'https://paypage.ngenius-payments.com/?code=live123',
+              },
+            },
+          }),
+        });
+      globalThis.fetch = liveFetch as unknown as typeof fetch;
+      const liveCreated = await createNGeniusSandboxOrder(
+        {
+          orderNumber: 'PD-LIVE-1',
+          amount: 194.25,
+          currency: 'AED',
+          redirectUrl: 'https://petdrop.ae/checkout?payment_return=ngenius',
+        },
+        {
+          ...testConfig,
+          apiBase: 'https://api-gateway.ngenius-payments.com',
+          realmName: 'networkinternational',
+          sandboxMode: false,
+        },
+      );
+      expect(liveCreated.paymentUrl).toBe('https://paypage.ngenius-payments.com/?code=live123');
+      expect(liveFetch).toHaveBeenNthCalledWith(
+        1,
+        'https://api-gateway.ngenius-payments.com/identity/auth/access-token',
+        expect.objectContaining({
+          body: JSON.stringify({ realmName: 'networkinternational' }),
+        }),
+      );
+      expect(liveFetch).toHaveBeenCalledTimes(3);
+
+      // Verify diagnostic message when a Sandbox API key is left in Secrets for Live mode
+      const sandboxKeyOnLiveFetch = vi
+        .fn()
+        .mockResolvedValue({
+          ok: false,
+          status: 400,
+          text: async () =>
+            JSON.stringify({ errors: [{ errorCode: 'badTokenRequest', message: 'Bad token request' }] }),
+        });
+      // When sandbox probe runs as the final call, return 200 ok
+      const liveFailThenSandboxOkFetch = vi
+        .fn()
+        .mockImplementation(async (url: string) => {
+          if (String(url).includes('.sandbox.')) {
+            return {
+              ok: true,
+              json: async () => ({ access_token: 'tok_sandbox_probe' }),
+            };
+          }
+          return sandboxKeyOnLiveFetch();
+        });
+      globalThis.fetch = liveFailThenSandboxOkFetch as unknown as typeof fetch;
+      await expect(
+        fetchNGeniusSession({
+          ...testConfig,
+          apiBase: 'https://api-gateway.ngenius-payments.com',
+          realmName: 'networkinternational',
+          sandboxMode: false,
+        }),
+      ).rejects.toThrow(/still a SANDBOX key/i);
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (prevApiKey === undefined) delete process.env.NGENIUS_API_KEY;
+      else process.env.NGENIUS_API_KEY = prevApiKey;
+      if (prevOutletRef === undefined) delete process.env.NGENIUS_OUTLET_REF;
+      else process.env.NGENIUS_OUTLET_REF = prevOutletRef;
+      if (prevRealm === undefined) delete process.env.NGENIUS_REALM_NAME;
+      else process.env.NGENIUS_REALM_NAME = prevRealm;
+      if (prevBase === undefined) delete process.env.NGENIUS_API_BASE;
+      else process.env.NGENIUS_API_BASE = prevBase;
+    }
+  });
+
+  it('builds structured Telegram prescription notification and dispatches to configured chat IDs', async () => {
+    const rxPayload = {
+      prescription_id: 'rx_test_abc123',
+      pet_name: 'Milo',
+      pet_species: 'dog',
+      clinic_name: 'Dubai Modern Vet Clinic',
+      product_name: 'Apoquel 16mg Tablets',
+      file_name: 'milo_prescription_2026.pdf',
+      file_mime: 'application/pdf',
+      file_size_bytes: 256 * 1024,
+      customer_name: 'Sara Al Zaabi',
+      customer_email: 'sara@example.com',
+      customer_phone: '+971 50 123 4567',
+      user_id: 'usr_sara_987',
+      order_number: 'PET-2026-9901',
+    };
+
+    const { htmlMessage, fallbackText } = buildTelegramPrescriptionMessage(rxPayload);
+
+    // Verify HTML layout contains key markers
+    expect(htmlMessage).toContain('NEW VETERINARY PRESCRIPTION UPLOADED');
+    expect(htmlMessage).toContain('<code>rx_test_abc123</code>');
+    expect(htmlMessage).toContain('Milo');
+    expect(htmlMessage).toContain('Dubai Modern Vet Clinic');
+    expect(htmlMessage).toContain('Apoquel 16mg Tablets');
+    expect(htmlMessage).toContain('milo_prescription_2026.pdf');
+    expect(htmlMessage).toContain('256 KB');
+    expect(htmlMessage).toContain('Sara Al Zaabi');
+    expect(htmlMessage).toContain('+971 50 123 4567');
+    expect(htmlMessage).toContain('PET-2026-9901');
+    expect(htmlMessage).toContain('Open PetDrop Admin');
+
+    // Verify fallback text
+    expect(fallbackText).toContain('NEW VETERINARY PRESCRIPTION UPLOADED');
+    expect(fallbackText).toContain('rx_test_abc123');
+    expect(fallbackText).toContain('Milo (dog)');
+
+    // Test sendTelegramPrescriptionAlert with mock fetch
+    const originalFetch = globalThis.fetch;
+    const prevBotToken = process.env.TELEGRAM_BOT_TOKEN;
+    const mockFetch = vi.fn().mockResolvedValue({
+      ok: true,
+      json: async () => ({ ok: true, result: { message_id: 888 } }),
+    });
+
+    try {
+      globalThis.fetch = mockFetch as unknown as typeof fetch;
+      process.env.TELEGRAM_BOT_TOKEN = 'mock_bot_token_12345';
+
+      const result = await sendTelegramPrescriptionAlert(rxPayload, {
+        chatIds: '111222333, 444555666',
+      });
+
+      expect(result.sent).toBe(true);
+      expect(result.sent_count).toBe(2);
+      expect(result.total_recipients).toBe(2);
+      expect(mockFetch).toHaveBeenCalledTimes(2);
+
+      const firstCallBody = JSON.parse(mockFetch.mock.calls[0][1].body as string);
+      expect(firstCallBody.chat_id).toBe('111222333');
+      expect(firstCallBody.parse_mode).toBe('HTML');
+      expect(firstCallBody.text).toContain('NEW VETERINARY PRESCRIPTION UPLOADED');
+    } finally {
+      globalThis.fetch = originalFetch;
+      if (prevBotToken === undefined) delete process.env.TELEGRAM_BOT_TOKEN;
+      else process.env.TELEGRAM_BOT_TOKEN = prevBotToken;
+    }
+  });
+
+  it('allows adding 30 ml and 40 ml options with distinct bottle images in ProductVariantsManager', () => {
+    const onChange = vi.fn();
+    const onNotify = vi.fn();
+
+    const { rerender } = render(
+      <ProductVariantsManager
+        variants={[]}
+        productImages={['/images/bottle-30ml.jpg', '/images/bottle-40ml.jpg']}
+        baseSku="PD-MED"
+        basePrice={120}
+        baseStock={10}
+        onChange={onChange}
+        onNotify={onNotify}
+      />,
+    );
+
+    // Click 30 ml and 40 ml preset buttons
+    fireEvent.click(screen.getByRole('button', { name: '+ 30 ml' }));
+    expect(onChange).toHaveBeenCalledTimes(1);
+    const after30 = onChange.mock.calls[0][0];
+    expect(after30).toHaveLength(1);
+    expect(after30[0].label).toBe('30 ml');
+
+    rerender(
+      <ProductVariantsManager
+        variants={after30}
+        productImages={['/images/bottle-30ml.jpg', '/images/bottle-40ml.jpg']}
+        baseSku="PD-MED"
+        basePrice={120}
+        baseStock={10}
+        onChange={onChange}
+        onNotify={onNotify}
+      />,
+    );
+
+    fireEvent.click(screen.getByRole('button', { name: '+ 40 ml' }));
+    const after40 = onChange.mock.calls[1][0];
+    expect(after40).toHaveLength(2);
+    expect(after40[1].label).toBe('40 ml');
+
+    rerender(
+      <ProductVariantsManager
+        variants={after40}
+        productImages={['/images/bottle-30ml.jpg', '/images/bottle-40ml.jpg']}
+        baseSku="PD-MED"
+        basePrice={120}
+        baseStock={10}
+        onChange={onChange}
+        onNotify={onNotify}
+      />,
+    );
+
+    // Assign gallery image 1 to option 1 (30 ml) and URL to option 2 (40 ml)
+    fireEvent.click(screen.getByRole('button', { name: 'Assign gallery image 1 to option 1' }));
+    const withImg1 = onChange.mock.calls[2][0];
+    expect(withImg1[0].image).toBe('/images/bottle-30ml.jpg');
+
+    rerender(
+      <ProductVariantsManager
+        variants={withImg1}
+        productImages={['/images/bottle-30ml.jpg', '/images/bottle-40ml.jpg']}
+        baseSku="PD-MED"
+        basePrice={120}
+        baseStock={10}
+        onChange={onChange}
+        onNotify={onNotify}
+      />,
+    );
+
+    const urlInput2 = screen.getByLabelText('Option image URL 2');
+    fireEvent.change(urlInput2, { target: { value: 'https://cdn.example.com/bottle-40ml.png' } });
+    fireEvent.keyDown(urlInput2, { key: 'Enter' });
+
+    const withImg2 = onChange.mock.calls[3][0];
+    expect(withImg2[1].image).toBe('https://cdn.example.com/bottle-40ml.png');
+  });
+
+  it('switches the displayed product image when clicking 30 ml vs 40 ml variant options on ProductDetailPage', () => {
+    const prod = SEED_PRODUCTS[0];
+    const origVariants = prod.variants;
+    const origImages = prod.images;
+    prod.images = ['https://cdn.example.com/default-bottle.jpg'];
+    prod.variants = [
+      {
+        id: 'v-30ml',
+        label: '30 ml Bottle',
+        sku: 'PD-BOT-30',
+        price: 95,
+        stock: 10,
+        image: 'https://cdn.example.com/30ml-bottle.jpg',
+      },
+      {
+        id: 'v-40ml',
+        label: '40 ml Bottle',
+        sku: 'PD-BOT-40',
+        price: 125,
+        stock: 8,
+        image: 'https://cdn.example.com/40ml-bottle.jpg',
+      },
+    ];
+
+    try {
+      const qc = new QueryClient({
+        defaultOptions: { queries: { retry: false } },
+      });
+      render(
+        <QueryClientProvider client={qc}>
+          <StoreProvider>
+            <MemoryRouter initialEntries={[`/product/${prod.slug}`]}>
+              <Routes>
+                <Route path="/product/:slug" element={<ProductDetailPage />} />
+              </Routes>
+            </MemoryRouter>
+          </StoreProvider>
+        </QueryClientProvider>,
+      );
+
+      // Initially 30 ml Bottle (index 0) is active, so 30ml image is shown
+      const initialHero = screen.getByAltText(`${prod.name} — 30 ml Bottle`);
+      expect(initialHero).toHaveAttribute('src', 'https://cdn.example.com/30ml-bottle.jpg');
+
+      // Click 40 ml Bottle option -> switches hero image to 40ml bottle image
+      fireEvent.click(screen.getByRole('button', { name: /40 ml Bottle/i }));
+      const switchedHero = screen.getByAltText(`${prod.name} — 40 ml Bottle`);
+      expect(switchedHero).toHaveAttribute('src', 'https://cdn.example.com/40ml-bottle.jpg');
+
+      // Click 30 ml Bottle again -> switches back to 30ml bottle image
+      fireEvent.click(screen.getByRole('button', { name: /30 ml Bottle/i }));
+      const switchedBackHero = screen.getByAltText(`${prod.name} — 30 ml Bottle`);
+      expect(switchedBackHero).toHaveAttribute('src', 'https://cdn.example.com/30ml-bottle.jpg');
+    } finally {
+      prod.variants = origVariants;
+      prod.images = origImages;
+    }
+  });
+
+  it('edits per-variant Specifications and Ingredients & Composition in ProductVariantsManager and switches them live on ProductDetailPage', () => {
+    const onChange = vi.fn();
+    render(
+      <ProductVariantsManager
+        variants={[
+          {
+            id: 'v-30ml',
+            label: '30 ml Bottle',
+            sku: 'PD-BOT-30',
+            price: 95,
+            stock: 10,
+          },
+        ]}
+        baseSku="PD-BOT"
+        basePrice={95}
+        baseStock={10}
+        onChange={onChange}
+        onNotify={vi.fn()}
+      />,
+    );
+
+    // Open per-option Specs & Ingredients drawer
+    fireEvent.click(
+      screen.getByRole('button', { name: /Toggle specs and ingredients for option 1/i }),
+    );
+    fireEvent.change(screen.getByLabelText(/Option ingredients 1/i), {
+      target: { value: '30ml concentrate: Salmon oil 45%, Vitamin E 5%' },
+    });
+    expect(onChange).toHaveBeenLastCalledWith([
+      expect.objectContaining({
+        id: 'v-30ml',
+        ingredients: '30ml concentrate: Salmon oil 45%, Vitamin E 5%',
+      }),
+    ]);
+
+    fireEvent.click(screen.getByRole('button', { name: /\+ Dosage/i }));
+    expect(onChange).toHaveBeenLastCalledWith([
+      expect.objectContaining({
+        id: 'v-30ml',
+        specifications: { Dosage: '' },
+      }),
+    ]);
+
+    // Now test ProductDetailPage dynamic switching across 30 ml vs 40 ml
+    const prod = SEED_PRODUCTS[0];
+    const origVariants = prod.variants;
+    const origIngredients = prod.ingredients;
+    const origSpecs = prod.specifications;
+    prod.ingredients = 'Default base formula';
+    prod.specifications = { Manufacturer: 'PetDrop Labs', Volume: '30 ml' };
+    prod.variants = [
+      {
+        id: 'v-30ml',
+        label: '30 ml Bottle',
+        sku: 'PD-BOT-30',
+        price: 95,
+        stock: 10,
+        ingredients: '30ml gentle puppy strength (10 mg/ml)',
+        specifications: { Volume: '30 ml', Dosage: '1 dropper daily' },
+      },
+      {
+        id: 'v-40ml',
+        label: '40 ml Bottle',
+        sku: 'PD-BOT-40',
+        price: 125,
+        stock: 8,
+        ingredients: '40ml adult high-strength formula (20 mg/ml)',
+        specifications: { Volume: '40 ml', Dosage: '2 droppers daily' },
+      },
+    ];
+
+    try {
+      const qc = new QueryClient({ defaultOptions: { queries: { retry: false } } });
+      render(
+        <QueryClientProvider client={qc}>
+          <StoreProvider>
+            <MemoryRouter initialEntries={[`/product/${prod.slug}`]}>
+              <Routes>
+                <Route path="/product/:slug" element={<ProductDetailPage />} />
+              </Routes>
+            </MemoryRouter>
+          </StoreProvider>
+        </QueryClientProvider>,
+      );
+
+      // Initially 30 ml Bottle is active
+      expect(
+        screen.getByText('30ml gentle puppy strength (10 mg/ml)'),
+      ).toBeInTheDocument();
+      expect(screen.getByText('1 dropper daily')).toBeInTheDocument();
+      expect(screen.getByText('PetDrop Labs')).toBeInTheDocument();
+
+      // Switch to 40 ml Bottle -> switches ingredients & specs
+      fireEvent.click(screen.getByRole('button', { name: /40 ml Bottle/i }));
+      expect(
+        screen.getByText('40ml adult high-strength formula (20 mg/ml)'),
+      ).toBeInTheDocument();
+      expect(screen.getByText('2 droppers daily')).toBeInTheDocument();
+      expect(screen.queryByText('1 dropper daily')).not.toBeInTheDocument();
+    } finally {
+      prod.variants = origVariants;
+      prod.ingredients = origIngredients;
+      prod.specifications = origSpecs;
+    }
+  });
 });
+
+
 

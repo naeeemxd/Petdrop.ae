@@ -31,8 +31,23 @@ export interface MaxExTrackingResult {
   fetchedAt: string;
 }
 
+export interface OrderTrackingResult {
+  found: boolean;
+  status: 'waiting_for_dispatch' | 'dispatched' | 'cancelled' | 'invalid';
+  orderNumber: string;
+  orderStatus?: string;
+  courier?: string;
+  courierUrl?: string;
+  message?: string;
+  steps: MaxExTrackingStep[];
+  summary?: MaxExTrackingSummary;
+  history: MaxExTrackingHistoryEntry[];
+  fetchedAt: string;
+}
+
 const MAXEX_TRACKING_URL = 'https://maxexuae.com/tracking/';
 const TRACKING_ID_REGEX = /^[A-Za-z0-9_-]{3,40}$/;
+const ORDER_ID_REGEX = /^PD-[A-Za-z0-9_-]{2,36}$/i;
 
 export function normalizeTrackingNumber(raw: string): string {
   return String(raw || '').trim();
@@ -40,6 +55,14 @@ export function normalizeTrackingNumber(raw: string): string {
 
 export function isValidTrackingNumber(raw: string): boolean {
   return TRACKING_ID_REGEX.test(normalizeTrackingNumber(raw));
+}
+
+export function normalizeOrderId(raw: string): string {
+  return String(raw || '').trim().toUpperCase();
+}
+
+export function isValidOrderId(raw: string): boolean {
+  return ORDER_ID_REGEX.test(normalizeOrderId(raw));
 }
 
 function decodeHtmlEntities(input: string): string {

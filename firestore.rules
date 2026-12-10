@@ -245,6 +245,20 @@ service cloud.firestore {
         data.updated_at is timestamp;
     }
 
+    function isValidOrderTracking(data, orderNumber) {
+      return data.keys().hasAll(['order_number', 'order_id', 'user_id', 'order_status', 'dispatched', 'created_at', 'updated_at']) &&
+        data.keys().hasOnly(['order_number', 'order_id', 'user_id', 'order_status', 'dispatched', 'tracking_number', 'courier_name', 'created_at', 'updated_at']) &&
+        data.order_number is string && data.order_number == orderNumber && data.order_number.size() >= 4 && data.order_number.size() <= 40 &&
+        data.order_id is string && data.order_id.size() >= 1 && data.order_id.size() <= 128 &&
+        data.user_id is string && data.user_id.size() >= 1 && data.user_id.size() <= 128 &&
+        data.order_status in ['Pending', 'Awaiting Payment', 'Confirmed', 'Processing', 'Packed', 'Shipped', 'Out for Delivery', 'Delivered', 'Cancelled', 'Refunded'] &&
+        data.dispatched is bool &&
+        (!('tracking_number' in data) || (data.tracking_number is string && data.tracking_number.size() >= 3 && data.tracking_number.size() <= 64)) &&
+        (!('courier_name' in data) || (data.courier_name is string && data.courier_name.size() >= 2 && data.courier_name.size() <= 80)) &&
+        data.created_at is timestamp &&
+        data.updated_at is timestamp;
+    }
+
     function isValidPayment(data) {
       return data.keys().hasAll(['order_id', 'user_id', 'provider', 'amount', 'currency', 'status', 'idempotency_key', 'created_at', 'updated_at']) &&
         data.keys().hasOnly(['order_id', 'user_id', 'provider', 'amount', 'currency', 'status', 'intent_id', 'idempotency_key', 'created_at', 'updated_at']) &&
@@ -352,7 +366,7 @@ service cloud.firestore {
 
     function isValidStoreSettings(data) {
       return data.keys().hasAll(['brand_name', 'domain', 'currency_code', 'vat_rate_percent', 'cod_enabled', 'restricted_medicine_sales_enabled', 'updated_at']) &&
-        data.keys().hasOnly(['brand_name', 'domain', 'tagline', 'currency_code', 'vat_rate_percent', 'free_shipping_threshold', 'standard_shipping_fee', 'express_shipping_fee', 'cod_enabled', 'online_gateway_enabled', 'restricted_medicine_sales_enabled', 'support_email', 'support_phone', 'default_country', 'emirates', 'hero_scroll_seconds', 'updated_at']) &&
+        data.keys().hasOnly(['brand_name', 'domain', 'tagline', 'currency_code', 'vat_rate_percent', 'free_shipping_threshold', 'standard_shipping_fee', 'express_shipping_fee', 'same_day_shipping_fee', 'cod_enabled', 'online_gateway_enabled', 'restricted_medicine_sales_enabled', 'support_email', 'support_phone', 'default_country', 'emirates', 'hero_scroll_seconds', 'telegram_chat_id', 'telegram_chat_id_2', 'updated_at']) &&
         data.brand_name is string && data.brand_name.size() >= 1 && data.brand_name.size() <= 80 &&
         data.domain is string && data.domain.size() >= 3 && data.domain.size() <= 120 &&
         (!('tagline' in data) || (data.tagline is string && data.tagline.size() <= 180)) &&
@@ -361,6 +375,7 @@ service cloud.firestore {
         (!('free_shipping_threshold' in data) || (data.free_shipping_threshold is number && data.free_shipping_threshold >= 0)) &&
         (!('standard_shipping_fee' in data) || (data.standard_shipping_fee is number && data.standard_shipping_fee >= 0)) &&
         (!('express_shipping_fee' in data) || (data.express_shipping_fee is number && data.express_shipping_fee >= 0)) &&
+        (!('same_day_shipping_fee' in data) || (data.same_day_shipping_fee is number && data.same_day_shipping_fee >= 0)) &&
         data.cod_enabled is bool &&
         (!('online_gateway_enabled' in data) || data.online_gateway_enabled is bool) &&
         data.restricted_medicine_sales_enabled is bool &&
@@ -369,6 +384,8 @@ service cloud.firestore {
         (!('default_country' in data) || (data.default_country is string && data.default_country.size() <= 64)) &&
         (!('emirates' in data) || (data.emirates is list && data.emirates.size() <= 20)) &&
         (!('hero_scroll_seconds' in data) || (data.hero_scroll_seconds is number && data.hero_scroll_seconds >= 1 && data.hero_scroll_seconds <= 30)) &&
+        (!('telegram_chat_id' in data) || (data.telegram_chat_id is string && data.telegram_chat_id.size() <= 200)) &&
+        (!('telegram_chat_id_2' in data) || (data.telegram_chat_id_2 is string && data.telegram_chat_id_2.size() <= 200)) &&
         data.updated_at is timestamp;
     }
 
@@ -614,8 +631,18 @@ service cloud.firestore {
       allow create: if isValidId(orderId) && isVerifiedUser() &&
         isValidOrder(incoming()) &&
         incoming().user_id == request.auth.uid &&
-        incoming().order_status in ['Pending', 'Awaiting Payment'] &&
-        incoming().payment_status in ['Pending', 'Awaiting Payment'] &&
+        (
+          (
+            incoming().payment_method == 'cod' &&
+            incoming().order_status == 'Pending' &&
+            incoming().payment_status == 'Pending'
+          ) ||
+          (
+            incoming().payment_method == 'card_gateway' &&
+            incoming().order_status in ['Pending', 'Confirmed', 'Awaiting Payment'] &&
+            incoming().payment_status in ['Awaiting Payment', 'Paid']
+          )
+        ) &&
         incoming().created_at == request.time &&
         incoming().updated_at == request.time;
       allow update: if isValidId(orderId) && isVerifiedUser() && isValidOrder(incoming()) && (
@@ -638,6 +665,53 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    // 9b. Order Tracking (Non-PII Order-ID lookup & courier linkage)
+    match /order_tracking/{orderNumber} {
+      allow get: if isValidId(orderNumber);
+      allow list: if isAdmin();
+      allow create: if isValidId(orderNumber) && isVerifiedUser() &&
+        isValidOrderTracking(incoming(), orderNumber) &&
+        (
+          hasStaffRole(['SUPER_ADMIN', 'STORE_MANAGER', 'ORDER_MANAGER']) ||
+          (
+            incoming().user_id == request.auth.uid &&
+            incoming().dispatched == false &&
+            !('tracking_number' in incoming()) &&
+            !('courier_name' in incoming()) &&
+            (
+              exists(/databases/$(database)/documents/orders/$(incoming().order_id)) ||
+              existsAfter(/databases/$(database)/documents/orders/$(incoming().order_id))
+            )
+          )
+        ) &&
+        incoming().created_at == request.time &&
+        incoming().updated_at == request.time;
+      allow update: if isValidId(orderNumber) && isVerifiedUser() &&
+        isValidOrderTracking(incoming(), orderNumber) && (
+          (
+            hasStaffRole(['SUPER_ADMIN', 'STORE_MANAGER', 'ORDER_MANAGER']) &&
+            incoming().order_number == existing().order_number &&
+            incoming().order_id == existing().order_id &&
+            incoming().user_id == existing().user_id &&
+            incoming().created_at == existing().created_at &&
+            incoming().updated_at == request.time
+          ) ||
+          (
+            isOwner(existing().user_id) &&
+            existing().order_status in ['Pending', 'Awaiting Payment'] &&
+            incoming().order_status == 'Cancelled' &&
+            incoming().dispatched == existing().dispatched &&
+            incoming().order_number == existing().order_number &&
+            incoming().order_id == existing().order_id &&
+            incoming().user_id == existing().user_id &&
+            incoming().created_at == existing().created_at &&
+            incoming().updated_at == request.time &&
+            incoming().diff(existing()).affectedKeys().hasOnly(['order_status', 'updated_at'])
+          )
+        );
+      allow delete: if false;
+    }
+
     // 10. Payments
     match /payments/{paymentId} {
       allow get: if isValidId(paymentId) && (isOwner(existing().user_id) || hasStaffRole(['SUPER_ADMIN', 'STORE_MANAGER', 'ORDER_MANAGER']));
@@ -645,7 +719,10 @@ service cloud.firestore {
       allow create: if isValidId(paymentId) && isVerifiedUser() &&
         isValidPayment(incoming()) &&
         incoming().user_id == request.auth.uid &&
-        incoming().status in ['Pending', 'Awaiting Payment'] &&
+        (
+          (incoming().provider == 'cod' && incoming().status == 'Pending') ||
+          (incoming().provider != 'cod' && incoming().status in ['Awaiting Payment', 'Paid'])
+        ) &&
         (
           exists(/databases/$(database)/documents/orders/$(incoming().order_id)) ||
           existsAfter(/databases/$(database)/documents/orders/$(incoming().order_id))

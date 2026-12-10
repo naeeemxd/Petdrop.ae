@@ -17,6 +17,7 @@ import { DeliveryTrackingCard } from '../components/orders/DeliveryTrackingCard'
 import { useStore } from '../context/StoreContext';
 import { db } from '../firebase/client';
 import {
+  dispatchPrescriptionNotification,
   getPrescriptionSignedUrl,
   uploadPrescriptionToPrivateStorage,
 } from '../services/apiClient';
@@ -29,6 +30,7 @@ import {
   listUserOrders,
   listUserPrescriptions,
   saveAddress,
+  subscribeUserOrders,
 } from '../services/firestoreService';
 import type { CustomerAddress, Order, Prescription } from '../types/petdrop';
 
@@ -67,21 +69,22 @@ export function CustomerDashboardPage() {
   };
 
   const searchParams = useMemo(() => new URLSearchParams(location.search), [location.search]);
-  const queryTracking = (searchParams.get('tracking') || '').trim();
   const queryOrder = (searchParams.get('order') || '').trim();
+  const queryTracking = (searchParams.get('tracking') || '').trim();
+  const initialLookupOrder = queryOrder || queryTracking;
 
   const [activeTab, setActiveTab] = useState<AccountTab>(deriveTab);
   const [orders, setOrders] = useState<Order[]>([]);
   const [addresses, setAddresses] = useState<CustomerAddress[]>([]);
   const [prescriptions, setPrescriptions] = useState<Prescription[]>([]);
   const [loading, setLoading] = useState(false);
-  const [selectedTrackingNumber, setSelectedTrackingNumber] = useState(queryTracking);
-  const [autoTrackRequested, setAutoTrackRequested] = useState(Boolean(queryTracking));
+  const [selectedOrderNumber, setSelectedOrderNumber] = useState(initialLookupOrder);
+  const [autoTrackRequested, setAutoTrackRequested] = useState(Boolean(initialLookupOrder));
   const trackingPanelRef = useRef<HTMLDivElement | null>(null);
 
   // Profile fields
   const [displayName, setDisplayName] = useState('');
-  const [phone, setPhone] = useState('');
+  const [phone, setPhone] = useState('+971 ');
   const [preferredEmirate, setPreferredEmirate] = useState('Dubai');
 
   // Address form
@@ -101,24 +104,11 @@ export function CustomerDashboardPage() {
   }, [location.pathname]);
 
   useEffect(() => {
-    if (queryTracking) {
-      setSelectedTrackingNumber(queryTracking);
+    if (initialLookupOrder) {
+      setSelectedOrderNumber(initialLookupOrder);
       setAutoTrackRequested(true);
     }
-  }, [queryTracking]);
-
-  useEffect(() => {
-    if (!queryOrder || orders.length === 0) return;
-    const matched = orders.find(
-      (o) =>
-        o.order_number.toLowerCase() === queryOrder.toLowerCase() ||
-        o.id.toLowerCase() === queryOrder.toLowerCase(),
-    );
-    if (matched?.tracking_number) {
-      setSelectedTrackingNumber(matched.tracking_number);
-      setAutoTrackRequested(true);
-    }
-  }, [queryOrder, orders]);
+  }, [initialLookupOrder]);
 
   const loadAccountData = async () => {
     if (!user) return;
@@ -136,7 +126,7 @@ export function CustomerDashboardPage() {
       if (userSnap.exists()) {
         const u = userSnap.data();
         setDisplayName(u.display_name || user.displayName || '');
-        setPhone(u.phone || '');
+        setPhone(u.phone || '+971 ');
         setPreferredEmirate(u.preferred_emirate || 'Dubai');
       }
     } finally {
@@ -148,10 +138,28 @@ export function CustomerDashboardPage() {
     void loadAccountData();
   }, [user]);
 
-  const handleTrackOrderDelivery = (trackingNum: string) => {
-    const clean = trackingNum.trim();
+  // Real-time Firestore subscription: instantly updates user order status & courier tracking when Admin saves Track ID
+  useEffect(() => {
+    if (!user) {
+      setOrders([]);
+      return;
+    }
+    const unsubscribe = subscribeUserOrders(
+      user.uid,
+      (liveOrders) => {
+        setOrders(liveOrders);
+      },
+      (err) => {
+        console.warn('Real-time order sync warning:', err);
+      },
+    );
+    return () => unsubscribe();
+  }, [user]);
+
+  const handleTrackOrderDelivery = (orderNumber: string) => {
+    const clean = orderNumber.trim().toUpperCase();
     if (!clean) return;
-    setSelectedTrackingNumber(clean);
+    setSelectedOrderNumber(clean);
     setAutoTrackRequested(true);
     trackingPanelRef.current?.scrollIntoView({ behavior: 'smooth', block: 'start' });
   };
@@ -166,10 +174,11 @@ export function CustomerDashboardPage() {
       <div className="max-w-3xl mx-auto px-4 py-12 space-y-6">
         {isOrdersRoute && (
           <DeliveryTrackingCard
-            initialTrackingNumber={queryTracking}
-            autoLookup={Boolean(queryTracking)}
-            title="Track Delivery (Max Express UAE)"
-            subtitle="Enter your Max Express airwaybill / booking number to see live shipment milestones and history."
+            mode="order"
+            initialOrderNumber={initialLookupOrder}
+            autoLookup={Boolean(initialLookupOrder)}
+            title="Track Your Order"
+            subtitle="Enter your PetDrop Order ID (e.g. PD-123456) to check despatch and live delivery updates."
           />
         )}
         <div className="bg-white border border-[#E5E9E3] rounded-2xl p-8 text-center space-y-4 max-w-xl mx-auto">
@@ -246,7 +255,16 @@ export function CustomerDashboardPage() {
             maxDimension: 1400,
             maxOutputBytes: 620 * 1024,
           });
-      const uploaded = await uploadPrescriptionToPrivateStorage(payload);
+      const uploaded = await uploadPrescriptionToPrivateStorage({
+        ...payload,
+        pet_name: rxPetName.trim(),
+        pet_species: rxSpecies,
+        clinic_name: rxClinic.trim() || undefined,
+        customer_name: displayName || user.displayName || undefined,
+        customer_phone: phone || undefined,
+        telegram_chat_id: settings.telegram_chat_id,
+        telegram_chat_id_2: settings.telegram_chat_id_2,
+      });
       await createPrescriptionRecord(uploaded.id, {
         user_id: user.uid,
         pet_name: rxPetName.trim(),
@@ -258,9 +276,22 @@ export function CustomerDashboardPage() {
         private_storage_ref: uploaded.private_storage_ref,
         status: 'Uploaded',
       });
+      void dispatchPrescriptionNotification({
+        prescription_id: uploaded.id,
+        pet_name: rxPetName.trim(),
+        pet_species: rxSpecies,
+        clinic_name: rxClinic.trim() || undefined,
+        file_name: uploaded.file_name,
+        file_mime: uploaded.file_mime,
+        file_size_bytes: uploaded.file_size_bytes,
+        customer_name: displayName || user.displayName || undefined,
+        customer_phone: phone || undefined,
+        telegram_chat_id: settings.telegram_chat_id,
+        telegram_chat_id_2: settings.telegram_chat_id_2,
+      });
       setRxPetName('');
       setRxClinic('');
-      pushToast('Prescription document uploaded privately.');
+      pushToast('Prescription document uploaded. Staff will review and verify shortly.');
       void loadAccountData();
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Prescription upload failed.', 'error');
@@ -355,26 +386,27 @@ export function CustomerDashboardPage() {
                   <p className="text-sm text-[#8A928C] tabular-nums">
                     {orders[0].items.length} item(s) · {formatPrice(orders[0].total)} · Payment: {orders[0].payment_status}
                   </p>
-                  {orders[0].tracking_number && (
-                    <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E5E9E3]">
-                      <span className="text-xs text-[#303A34]">
-                        {orders[0].courier_name || 'Max Express UAE'} · Tracking #
-                        <strong className="font-mono ml-1">{orders[0].tracking_number}</strong>
-                      </span>
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setSelectedTrackingNumber(orders[0].tracking_number || '');
-                          setAutoTrackRequested(true);
-                          navigate(`/account/orders?tracking=${encodeURIComponent(orders[0].tracking_number || '')}`);
-                        }}
-                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#285943] text-white text-xs font-semibold hover:bg-[#1E4433]"
-                      >
-                        <Truck className="w-3.5 h-3.5" />
-                        Track Delivery
-                      </button>
-                    </div>
-                  )}
+                  <div className="flex flex-wrap items-center justify-between gap-2 pt-2 border-t border-[#E5E9E3]">
+                    <span className="text-xs text-[#303A34]">
+                      {orders[0].order_status === 'Cancelled' || orders[0].order_status === 'Refunded'
+                        ? `Order ${orders[0].order_status}`
+                        : orders[0].tracking_number
+                          ? `Dispatched via ${orders[0].courier_name || 'Max Express UAE'}`
+                          : 'Waiting for despatch — courier tracking updates once dispatched'}
+                    </span>
+                    <button
+                      type="button"
+                      onClick={() => {
+                        setSelectedOrderNumber(orders[0].order_number);
+                        setAutoTrackRequested(true);
+                        navigate(`/account/orders?order=${encodeURIComponent(orders[0].order_number)}`);
+                      }}
+                      className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#285943] text-white text-xs font-semibold hover:bg-[#1E4433]"
+                    >
+                      <Truck className="w-3.5 h-3.5" />
+                      Track Order
+                    </button>
+                  </div>
                 </div>
               )}
             </div>
@@ -384,19 +416,20 @@ export function CustomerDashboardPage() {
             <div className="space-y-5">
               <div className="flex flex-wrap items-center justify-between gap-2">
                 <h1 className="text-2xl font-bold text-[#303A34]">Orders & Tracking</h1>
-                {queryOrder && (
+                {initialLookupOrder && (
                   <p className="text-xs text-[#8A928C]">
-                    Lookup filter: <strong className="text-[#303A34]">{queryOrder}</strong>
+                    Order lookup: <strong className="text-[#303A34]">{initialLookupOrder}</strong>
                   </p>
                 )}
               </div>
 
               <div ref={trackingPanelRef}>
                 <DeliveryTrackingCard
-                  initialTrackingNumber={selectedTrackingNumber}
+                  mode="order"
+                  initialOrderNumber={selectedOrderNumber}
                   autoLookup={autoTrackRequested}
-                  title="Track Delivery (Max Express UAE)"
-                  subtitle="Enter your Max Express airwaybill / booking number or click Track Delivery on any dispatched order below."
+                  title="Track Your Order"
+                  subtitle="Enter your PetDrop Order ID (e.g. PD-123456) or click Track Order on any order below."
                 />
               </div>
 
@@ -437,24 +470,25 @@ export function CustomerDashboardPage() {
                       </div>
                     </div>
 
-                    {order.tracking_number && (
-                      <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[#F6F3E9] border border-[#E5E9E3] px-4 py-2.5 text-xs">
-                        <div className="flex items-center gap-2 text-[#303A34]">
-                          <Truck className="w-4 h-4 text-[#285943] shrink-0" />
-                          <span>
-                            Courier: <strong>{order.courier_name || 'Max Express UAE'}</strong> · Tracking #
-                            <strong className="font-mono ml-1 text-[#1F4A38]">{order.tracking_number}</strong>
-                          </span>
-                        </div>
-                        <button
-                          type="button"
-                          onClick={() => handleTrackOrderDelivery(order.tracking_number || '')}
-                          className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#285943] text-white font-semibold hover:bg-[#1E4433] transition-colors cursor-pointer"
-                        >
-                          Track Delivery
-                        </button>
+                    <div className="flex flex-wrap items-center justify-between gap-3 rounded-xl bg-[#F6F3E9] border border-[#E5E9E3] px-4 py-2.5 text-xs">
+                      <div className="flex items-center gap-2 text-[#303A34]">
+                        <Truck className="w-4 h-4 text-[#285943] shrink-0" />
+                        <span>
+                          {order.order_status === 'Cancelled' || order.order_status === 'Refunded'
+                            ? `Order ${order.order_status}`
+                            : order.tracking_number
+                              ? `Dispatched via ${order.courier_name || 'Max Express UAE'} — ready for live tracking`
+                              : 'Waiting for despatch — courier booking pending manual registration'}
+                        </span>
                       </div>
-                    )}
+                      <button
+                        type="button"
+                        onClick={() => handleTrackOrderDelivery(order.order_number)}
+                        className="inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-[#285943] text-white font-semibold hover:bg-[#1E4433] transition-colors cursor-pointer"
+                      >
+                        Track Order
+                      </button>
+                    </div>
 
                     <div className="space-y-1.5 text-xs">
                       {order.items.map((item, idx) => (

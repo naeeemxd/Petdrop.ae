@@ -49,6 +49,9 @@ export interface ProductVariant {
   price: number;
   compare_at_price?: number;
   stock: number;
+  image?: string;
+  specifications?: Record<string, string>;
+  ingredients?: string;
 }
 
 export interface MedicineInformation {
@@ -295,6 +298,7 @@ export interface StoreSettings {
   free_shipping_threshold: number;
   standard_shipping_fee: number;
   express_shipping_fee: number;
+  same_day_shipping_fee?: number;
   cod_enabled: boolean;
   online_gateway_enabled: boolean;
   restricted_medicine_sales_enabled: boolean;

@@ -18,6 +18,7 @@ import { motion } from 'motion/react';
 import { Link, useNavigate } from 'react-router-dom';
 import { TrustedBrandsCarousel } from '../components/common/TrustedBrandsCarousel';
 import { SafeImage } from '../components/common/SafeImage';
+import { CategoryProductsTrack } from '../components/home/CategoryProductsTrack';
 import { CategoryShowcaseCards } from '../components/home/CategoryShowcaseCards';
 import { HeroImageTrainSlider } from '../components/home/HeroImageTrainSlider';
 import { PetFoodFinder } from '../components/home/PetFoodFinder';
@@ -209,6 +210,18 @@ export function HomePage() {
     return map;
   }, [activeCategories, products]);
 
+  const categoryProductsMap = useMemo(() => {
+    const map = new Map<string, typeof products>();
+    const published = products.filter((p) => p.published !== false);
+    for (const cat of activeCategories) {
+      const catProds = published.filter((p) =>
+        getProductCategoryIds(p).includes(cat.id),
+      );
+      map.set(cat.id, catProds);
+    }
+    return map;
+  }, [activeCategories, products]);
+
   const visibleBestSellers = useMemo(() => {
     const published = products.filter((p) => p.published);
     const matchesFilter = (p: (typeof products)[number]) => {
@@ -276,16 +289,12 @@ export function HomePage() {
 
   const handleTrackOrderSubmit = (e: React.FormEvent) => {
     e.preventDefault();
-    const cleaned = trackOrderNumber.trim();
+    const cleaned = trackOrderNumber.trim().toUpperCase();
     if (!cleaned) {
-      pushToast('Please enter your PetDrop order number or Max Express tracking ID.', 'error');
+      pushToast('Please enter your PetDrop Order ID (e.g. PD-123456).', 'error');
       return;
     }
-    if (/^pd[-_]/i.test(cleaned)) {
-      navigate(`/account/orders?order=${encodeURIComponent(cleaned)}`);
-      return;
-    }
-    navigate(`/account/orders?tracking=${encodeURIComponent(cleaned)}`);
+    navigate(`/account/orders?order=${encodeURIComponent(cleaned)}`);
   };
 
   const handleBirthdayClubSubmit = async (e: React.FormEvent) => {
@@ -451,15 +460,26 @@ export function HomePage() {
 
         <div
           data-testid="shop-by-category-list"
-          className="grid grid-cols-1 gap-5 sm:gap-6"
+          className="grid grid-cols-1 gap-7 sm:gap-9"
         >
           {activeCategories.map((cat, idx) => (
-            <ShopCategoryCardTile
+            <div
               key={cat.id}
-              category={cat}
-              index={idx}
-              previewImages={categoryPreviewImagesMap.get(cat.id)}
-            />
+              className="space-y-3 sm:space-y-4"
+              data-testid={`category-row-${cat.id}`}
+            >
+              <ShopCategoryCardTile
+                category={cat}
+                index={idx}
+                previewImages={categoryPreviewImagesMap.get(cat.id)}
+              />
+              <CategoryProductsTrack
+                category={cat}
+                products={categoryProductsMap.get(cat.id) || []}
+                accentVariant={idx % 2 === 0 ? 'orange' : 'forest'}
+                autoScrollSeconds={Math.max(1, Math.min(30, Number(settings.hero_scroll_seconds) || 3))}
+              />
+            </div>
           ))}
         </div>
       </section>
@@ -853,7 +873,7 @@ export function HomePage() {
             </div>
             <div>
               <h2 className="text-base font-extrabold text-[#1F4A38]">Track Your Order</h2>
-              <p className="text-xs text-[#8A928C]">Max Express UAE live delivery status</p>
+              <p className="text-xs text-[#8A928C]">Enter your Order ID for despatch &amp; delivery updates</p>
             </div>
           </div>
           <form onSubmit={handleTrackOrderSubmit} className="flex gap-2">
@@ -861,8 +881,8 @@ export function HomePage() {
               type="text"
               value={trackOrderNumber}
               onChange={(e) => setTrackOrderNumber(e.target.value)}
-              placeholder="Order # or MaxEx Tracking ID"
-              aria-label="Enter Order Number or MaxEx Tracking ID"
+              placeholder="Enter Order ID (e.g. PD-123456)"
+              aria-label="Enter PetDrop Order ID"
               className="flex-1 min-w-0 px-3 py-2 rounded-lg border border-[#DCE3DA] text-xs text-[#303A34] placeholder:text-[#8A928C] focus:outline-none focus:border-[#285943]"
             />
             <button

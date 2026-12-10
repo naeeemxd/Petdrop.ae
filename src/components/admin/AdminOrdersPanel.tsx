@@ -351,10 +351,17 @@ export function AdminOrdersPanel({
                       <p className="text-[10px] font-semibold text-[#285943] mt-0.5">
                         {formatDeliveryMethodLabel(order.delivery_method)}
                       </p>
-                      {order.tracking_number && (
+                      {order.tracking_number ? (
                         <p className="text-[10px] font-mono font-bold text-[#1F4A38] mt-0.5">
                           MaxEx #{order.tracking_number}
                         </p>
+                      ) : (
+                        order.order_status !== 'Cancelled' &&
+                        order.order_status !== 'Refunded' && (
+                          <p className="text-[10px] font-semibold text-amber-700 mt-0.5">
+                            Waiting for despatch
+                          </p>
+                        )
                       )}
                     </td>
 
@@ -539,8 +546,14 @@ export function AdminOrdersPanel({
                   </button>
                 </div>
 
+                <p className="text-[11px] text-[#8A928C]">
+                  Linking a courier Track ID here connects it to this Order ID so customers can track
+                  delivery using their Order ID without seeing the courier number.
+                </p>
+
                 {previewLiveTracking && trackingDraft.trim() && (
                   <DeliveryTrackingCard
+                    mode="admin_courier"
                     initialTrackingNumber={trackingDraft.trim()}
                     autoLookup
                     compact

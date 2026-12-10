@@ -19,7 +19,10 @@ import { motion } from 'motion/react';
 import { SafeImage } from '../components/common/SafeImage';
 import { ProductCard } from '../components/products/ProductCard';
 import { useStore } from '../context/StoreContext';
-import { uploadPrescriptionToPrivateStorage } from '../services/apiClient';
+import {
+  dispatchPrescriptionNotification,
+  uploadPrescriptionToPrivateStorage,
+} from '../services/apiClient';
 import {
   createPrescriptionRecord,
   listUserPrescriptions,
@@ -69,7 +72,21 @@ export function ProductDetailPage() {
 
   useEffect(() => {
     setSelectedVariantIdx(0);
-    setSelectedImageIdx(0);
+    const initialVariantImg = product?.variants?.[0]?.image;
+    if (initialVariantImg) {
+      const combined = Array.from(
+        new Set([
+          ...(product?.images || []),
+          ...(product?.variants || [])
+            .map((v) => v.image)
+            .filter((img): img is string => Boolean(img && img.trim())),
+        ]),
+      );
+      const matchIdx = combined.indexOf(initialVariantImg);
+      setSelectedImageIdx(matchIdx >= 0 ? matchIdx : 0);
+    } else {
+      setSelectedImageIdx(0);
+    }
     setQty(1);
     setRxError(null);
     setRxSpecies(product?.pet_type === 'cat' ? 'cat' : 'dog');
@@ -80,7 +97,7 @@ export function ProductDetailPage() {
         window.scrollTo(0, 0);
       }
     }
-  }, [slug, product?.pet_type]);
+  }, [slug, product?.id, product?.pet_type]);
 
   const refreshPrescriptions = useCallback(async () => {
     if (!user?.uid || !product?.prescription_required) {
@@ -143,6 +160,38 @@ export function ProductDetailPage() {
   const activeSku = activeVariant ? activeVariant.sku : product.sku;
   const isWishlisted = wishlist.includes(product.id);
 
+  const galleryImages = Array.from(
+    new Set([
+      ...(product.images || []),
+      ...(product.variants || [])
+        .map((v) => v.image)
+        .filter((img): img is string => Boolean(img && img.trim())),
+    ]),
+  );
+  const activeDisplayImage =
+    galleryImages[selectedImageIdx] || activeVariant?.image || product.images[0];
+  const hasVariantIngredients = Boolean(activeVariant?.ingredients?.trim());
+  const activeIngredients = hasVariantIngredients
+    ? activeVariant!.ingredients!.trim()
+    : product.ingredients;
+  const variantSpecs = activeVariant?.specifications || {};
+  const hasVariantSpecifications = Object.keys(variantSpecs).length > 0;
+  const activeSpecifications: Record<string, string> = {
+    ...(product.specifications || {}),
+    ...variantSpecs,
+  };
+
+  const handleSelectVariant = (idx: number) => {
+    setSelectedVariantIdx(idx);
+    const chosen = product.variants[idx];
+    if (chosen?.image) {
+      const matchIdx = galleryImages.indexOf(chosen.image);
+      setSelectedImageIdx(matchIdx >= 0 ? matchIdx : 0);
+    } else {
+      setSelectedImageIdx(0);
+    }
+  };
+
   const productReviews = reviews.filter((r) => r.product_id === product.id && r.approved);
   const related = products
     .filter(
@@ -199,10 +248,21 @@ export function ProductDetailPage() {
             maxOutputBytes: 620 * 1024,
           });
 
-      const uploaded = await uploadPrescriptionToPrivateStorage(payload);
       const effectivePetName =
         rxPetName.trim() ||
         (rxSpecies === 'cat' ? 'My Cat' : rxSpecies === 'dog' ? 'My Dog' : 'My Pet');
+
+      const uploaded = await uploadPrescriptionToPrivateStorage({
+        ...payload,
+        pet_name: effectivePetName,
+        pet_species: rxSpecies,
+        clinic_name: rxClinic.trim() || undefined,
+        product_name: product.name,
+        customer_name: user.displayName || undefined,
+        customer_email: user.email || undefined,
+        telegram_chat_id: settings.telegram_chat_id,
+        telegram_chat_id_2: settings.telegram_chat_id_2,
+      });
 
       await createPrescriptionRecord(uploaded.id, {
         user_id: user.uid,
@@ -216,6 +276,21 @@ export function ProductDetailPage() {
         file_size_bytes: uploaded.file_size_bytes,
         private_storage_ref: uploaded.private_storage_ref,
         status: 'Uploaded',
+      });
+
+      void dispatchPrescriptionNotification({
+        prescription_id: uploaded.id,
+        pet_name: effectivePetName,
+        pet_species: rxSpecies,
+        clinic_name: rxClinic.trim() || undefined,
+        product_name: product.name,
+        file_name: uploaded.file_name,
+        file_mime: uploaded.file_mime,
+        file_size_bytes: uploaded.file_size_bytes,
+        customer_name: user.displayName || undefined,
+        customer_email: user.email || undefined,
+        telegram_chat_id: settings.telegram_chat_id,
+        telegram_chat_id_2: settings.telegram_chat_id_2,
       });
 
       await refreshPrescriptions();
@@ -326,24 +401,24 @@ export function ProductDetailPage() {
         >
           <div className="aspect-[4/3] bg-white border border-[#E5E9E3] rounded-2xl overflow-hidden">
             <motion.div
-              key={`${product.id}-${selectedImageIdx}`}
+              key={`${product.id}-${selectedImageIdx}-${activeDisplayImage || ''}`}
               initial={{ opacity: 0.75, scale: 0.99 }}
               animate={{ opacity: 1, scale: 1 }}
               transition={{ duration: 0.24, ease: [0.16, 1, 0.3, 1] }}
               className="w-full h-full"
             >
               <SafeImage
-                src={product.images[selectedImageIdx] || product.images[0]}
-                alt={product.name}
+                src={activeDisplayImage}
+                alt={activeVariant ? `${product.name} — ${activeVariant.label}` : product.name}
                 className="w-full h-full object-cover"
               />
             </motion.div>
           </div>
-          {product.images.length > 1 && (
-            <div className="flex gap-3">
-              {product.images.map((img, i) => (
+          {galleryImages.length > 1 && (
+            <div className="flex flex-wrap gap-3">
+              {galleryImages.map((img, i) => (
                 <button
-                  key={i}
+                  key={`${img}-${i}`}
                   type="button"
                   onClick={() => setSelectedImageIdx(i)}
                   className={`w-20 h-16 rounded-lg overflow-hidden border transition-all ${
@@ -413,14 +488,23 @@ export function ProductDetailPage() {
                   <button
                     key={v.id}
                     type="button"
-                    onClick={() => setSelectedVariantIdx(idx)}
-                    className={`px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors ${
+                    onClick={() => handleSelectVariant(idx)}
+                    className={`inline-flex items-center gap-2 px-3.5 py-2 rounded-lg text-xs font-semibold border transition-colors ${
                       selectedVariantIdx === idx
                         ? 'bg-[#285943] text-white border-[#285943]'
                         : 'bg-[#F6F3E9] text-[#303A34] border-[#E5E9E3] hover:border-[#285943]'
                     }`}
                   >
-                    {v.label} · {formatPrice(v.price)}
+                    {v.image && (
+                      <SafeImage
+                        src={v.image}
+                        alt={v.label}
+                        className="w-5 h-5 rounded object-cover shrink-0 border border-black/10 bg-white"
+                      />
+                    )}
+                    <span>
+                      {v.label} · {formatPrice(v.price)}
+                    </span>
                   </button>
                 ))}
               </div>
@@ -659,8 +743,15 @@ export function ProductDetailPage() {
       {/* Specifications, Ingredients & Medicine Info */}
       <div className="grid grid-cols-1 lg:grid-cols-12 gap-8">
         <div className="lg:col-span-6 bg-white border border-[#E5E9E3] rounded-2xl p-6 space-y-4">
-          <h2 className="text-lg font-bold text-[#303A34]">Ingredients & Composition</h2>
-          <p className="text-sm text-[#303A34]/80 leading-relaxed">{product.ingredients}</p>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-lg font-bold text-[#303A34]">Ingredients & Composition</h2>
+            {hasVariantIngredients && activeVariant && (
+              <span className="px-2.5 py-0.5 rounded-md bg-[#EEF4ED] text-[#285943] text-[11px] font-semibold">
+                {activeVariant.label}
+              </span>
+            )}
+          </div>
+          <p className="text-sm text-[#303A34]/80 leading-relaxed">{activeIngredients}</p>
           {product.medicine_information && (
             <div className="pt-4 border-t border-[#E5E9E3] space-y-2 text-xs text-[#303A34]/85">
               <p className="font-bold text-sm text-[#285943]">Manufacturer & Veterinary Guidance</p>
@@ -675,9 +766,16 @@ export function ProductDetailPage() {
         </div>
 
         <div className="lg:col-span-6 bg-white border border-[#E5E9E3] rounded-2xl p-6 space-y-4">
-          <h2 className="text-lg font-bold text-[#303A34]">Specifications</h2>
+          <div className="flex flex-wrap items-center justify-between gap-2">
+            <h2 className="text-lg font-bold text-[#303A34]">Specifications</h2>
+            {hasVariantSpecifications && activeVariant && (
+              <span className="px-2.5 py-0.5 rounded-md bg-[#EEF4ED] text-[#285943] text-[11px] font-semibold">
+                {activeVariant.label}
+              </span>
+            )}
+          </div>
           <dl className="divide-y divide-[#E5E9E3] text-sm">
-            {Object.entries(product.specifications || {}).map(([key, val]) => (
+            {Object.entries(activeSpecifications).map(([key, val]) => (
               <div key={key} className="py-2.5 flex items-center justify-between gap-4">
                 <dt className="text-[#8A928C]">{key}</dt>
                 <dd className="font-medium text-[#303A34] text-right">{val}</dd>

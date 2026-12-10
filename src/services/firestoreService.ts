@@ -7,6 +7,7 @@ import {
   getDoc,
   getDocs,
   limit,
+  onSnapshot,
   orderBy,
   query,
   runTransaction,
@@ -603,13 +604,17 @@ export async function fetchStorefrontData(includeUnpublished = false) {
 
 export async function saveUserCart(userId: string, items: CartItem[], couponCode?: string) {
   const ref = doc(db, 'carts', userId);
+  const cleanItems = items.map((item) => stripUndefined({ ...item }));
   try {
-    await setDoc(ref, {
-      user_id: userId,
-      items,
-      ...(couponCode ? { coupon_code: couponCode } : {}),
-      updated_at: serverTimestamp(),
-    });
+    await setDoc(
+      ref,
+      stripUndefined({
+        user_id: userId,
+        items: cleanItems,
+        ...(couponCode ? { coupon_code: couponCode } : {}),
+        updated_at: serverTimestamp(),
+      }),
+    );
   } catch (err) {
     handleFirestoreError(err, OperationType.WRITE, `carts/${userId}`);
   }
@@ -665,16 +670,17 @@ export async function saveAddress(
 ) {
   const id = existingId || `addr_${Date.now()}_${Math.random().toString(36).slice(2, 7)}`;
   const ref = doc(db, 'addresses', id);
+  const cleanPayload = stripUndefined({ ...payload });
   try {
     if (existingId) {
       await updateDoc(ref, {
-        ...payload,
+        ...cleanPayload,
         user_id: userId,
         updated_at: serverTimestamp(),
       });
     } else {
       await setDoc(ref, {
-        ...payload,
+        ...cleanPayload,
         user_id: userId,
         created_at: serverTimestamp(),
         updated_at: serverTimestamp(),
@@ -703,6 +709,8 @@ export async function placeTransactionalOrder(params: {
   shippingAddressSnapshot: Omit<CustomerAddress, 'id' | 'user_id' | 'is_default'>;
   deliveryMethod: 'standard' | 'express' | 'same_day';
   paymentMethod: 'cod' | 'card_gateway';
+  paymentStatus?: Order['payment_status'];
+  orderStatus?: OrderStatus;
   subtotal: number;
   discount: number;
   couponCode?: string;
@@ -713,12 +721,15 @@ export async function placeTransactionalOrder(params: {
   requiresPrescription: boolean;
   prescriptionId?: string;
   serverSignature: string;
-  intentId: string;
+  intentId?: string;
+  gatewayProvider?: string;
 }): Promise<string> {
   const orderId = `ord_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
   const paymentId = `pay_${Date.now()}_${Math.random().toString(36).slice(2, 8)}`;
+  const normalizedOrderNumber = params.orderNumber.trim().toUpperCase();
   const orderRef = doc(db, 'orders', orderId);
   const paymentRef = doc(db, 'payments', paymentId);
+  const trackingRef = doc(db, 'order_tracking', normalizedOrderNumber);
 
   try {
     await runTransaction(db, async (transaction) => {
@@ -745,11 +756,19 @@ export async function placeTransactionalOrder(params: {
       const cleanCustomer = stripUndefined({ ...params.customerSnapshot });
       const cleanShippingAddress = stripUndefined({ ...params.shippingAddressSnapshot });
 
+      const initialPaymentStatus: Order['payment_status'] =
+        params.paymentStatus ?? (params.paymentMethod === 'cod' ? 'Pending' : 'Awaiting Payment');
+
       const initialOrderStatus: OrderStatus =
-        params.paymentMethod === 'cod' ? 'Pending' : 'Awaiting Payment';
+        params.orderStatus ??
+        (params.paymentMethod === 'cod'
+          ? 'Pending'
+          : initialPaymentStatus === 'Paid'
+            ? 'Confirmed'
+            : 'Awaiting Payment');
 
       transaction.set(orderRef, {
-        order_number: params.orderNumber,
+        order_number: normalizedOrderNumber,
         user_id: params.userId,
         idempotency_key: params.idempotencyKey,
         items: cleanItems,
@@ -764,7 +783,7 @@ export async function placeTransactionalOrder(params: {
         tax: params.tax,
         total: params.total,
         currency: params.currency,
-        payment_status: params.paymentMethod === 'cod' ? 'Pending' : 'Awaiting Payment',
+        payment_status: initialPaymentStatus,
         order_status: initialOrderStatus,
         prescription_status: params.requiresPrescription ? 'Under Review' : 'Not Required',
         ...(params.prescriptionId ? { prescription_id: params.prescriptionId } : {}),
@@ -774,8 +793,10 @@ export async function placeTransactionalOrder(params: {
             status: initialOrderStatus,
             note:
               params.paymentMethod === 'cod'
-                ? 'Order placed with Cash on Delivery.'
-                : 'Order created; awaiting payment gateway confirmation.',
+                ? 'Order placed with Cash on Delivery. Waiting for despatch.'
+                : initialPaymentStatus === 'Paid'
+                  ? 'Online payment confirmed via N-Genius. Waiting for despatch.'
+                  : 'Order created; awaiting payment gateway confirmation.',
             timestamp: new Date().toISOString(),
             actor: params.customerSnapshot.email,
           },
@@ -784,18 +805,45 @@ export async function placeTransactionalOrder(params: {
         updated_at: serverTimestamp(),
       });
 
-      transaction.set(paymentRef, {
+      transaction.set(trackingRef, {
+        order_number: normalizedOrderNumber,
         order_id: orderId,
         user_id: params.userId,
-        provider: params.paymentMethod === 'cod' ? 'cod' : 'uae_gateway_sandbox',
-        amount: params.total,
-        currency: params.currency,
-        status: params.paymentMethod === 'cod' ? 'Pending' : 'Awaiting Payment',
-        intent_id: params.intentId,
-        idempotency_key: params.idempotencyKey,
+        order_status: initialOrderStatus,
+        dispatched: false,
         created_at: serverTimestamp(),
         updated_at: serverTimestamp(),
       });
+
+      const resolvedProvider =
+        params.paymentMethod === 'cod'
+          ? 'cod'
+          : params.gatewayProvider === 'network_international' ||
+              params.gatewayProvider === 'telr' ||
+              params.gatewayProvider === 'stripe_uae'
+            ? params.gatewayProvider
+            : 'network_international';
+
+      const cleanIntentId =
+        typeof params.intentId === 'string' && params.intentId.trim()
+          ? params.intentId.trim().slice(0, 128)
+          : undefined;
+
+      transaction.set(
+        paymentRef,
+        stripUndefined({
+          order_id: orderId,
+          user_id: params.userId,
+          provider: resolvedProvider,
+          amount: params.total,
+          currency: params.currency,
+          status: initialPaymentStatus,
+          ...(cleanIntentId ? { intent_id: cleanIntentId } : {}),
+          idempotency_key: params.idempotencyKey,
+          created_at: serverTimestamp(),
+          updated_at: serverTimestamp(),
+        }),
+      );
 
       if (params.prescriptionId) {
         transaction.update(doc(db, 'prescriptions', params.prescriptionId), {
@@ -815,7 +863,7 @@ export async function placeTransactionalOrder(params: {
     await addDoc(collection(db, 'notifications'), {
       user_id: params.userId,
       audience: 'customer',
-      title: `Order ${params.orderNumber} Received`,
+      title: `Order ${normalizedOrderNumber} Received`,
       message: `Thank you for ordering from PetDrop. Total: ${params.currency} ${params.total.toFixed(2)}.`,
       channel: 'in_app',
       status: 'sent',
@@ -831,7 +879,12 @@ export async function placeTransactionalOrder(params: {
 export async function listUserOrders(userId: string): Promise<Order[]> {
   try {
     const snap = await getDocs(
-      query(collection(db, 'orders'), where('user_id', '==', userId), orderBy('created_at', 'desc')),
+      query(
+        collection(db, 'orders'),
+        where('user_id', '==', userId),
+        orderBy('created_at', 'desc'),
+        limit(50),
+      ),
     );
     return snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Order, 'id'>) }));
   } catch (err) {
@@ -839,8 +892,41 @@ export async function listUserOrders(userId: string): Promise<Order[]> {
   }
 }
 
+export function subscribeUserOrders(
+  userId: string,
+  onOrders: (orders: Order[]) => void,
+  onError?: (err: unknown) => void,
+): () => void {
+  const q = query(
+    collection(db, 'orders'),
+    where('user_id', '==', userId),
+    orderBy('created_at', 'desc'),
+    limit(50),
+  );
+  return onSnapshot(
+    q,
+    (snap) => {
+      const orders = snap.docs.map((d) => ({ id: d.id, ...(d.data() as Omit<Order, 'id'>) }));
+      onOrders(orders);
+    },
+    (err) => {
+      if (onError) {
+        onError(err);
+      } else {
+        try {
+          handleFirestoreError(err, OperationType.LIST, 'orders');
+        } catch (wrapped) {
+          console.error('Order listener error:', wrapped);
+        }
+      }
+    },
+  );
+}
+
 export async function cancelCustomerOrder(order: Order) {
   const ref = doc(db, 'orders', order.id);
+  const normalizedOrderNumber = order.order_number?.trim().toUpperCase() || '';
+  const trackingRef = normalizedOrderNumber ? doc(db, 'order_tracking', normalizedOrderNumber) : null;
   try {
     await runTransaction(db, async (transaction) => {
       const snap = await transaction.get(ref);
@@ -850,16 +936,20 @@ export async function cancelCustomerOrder(order: Order) {
         throw new Error('Only pending orders may be cancelled.');
       }
 
-      for (const item of current.items) {
-        const prodRef = doc(db, 'products', item.product_id);
-        const prodSnap = await transaction.get(prodRef);
+      const [trackingSnap, ...productSnaps] = await Promise.all([
+        trackingRef ? transaction.get(trackingRef) : Promise.resolve(null),
+        ...current.items.map((item) => transaction.get(doc(db, 'products', item.product_id))),
+      ]);
+
+      productSnaps.forEach((prodSnap, idx) => {
         if (prodSnap.exists()) {
-          transaction.update(prodRef, {
-            stock: Number(prodSnap.data().stock ?? 0) + item.quantity,
+          const qty = current.items[idx]?.quantity || 0;
+          transaction.update(prodSnap.ref, {
+            stock: Number(prodSnap.data().stock ?? 0) + qty,
             updated_at: serverTimestamp(),
           });
         }
-      }
+      });
 
       transaction.update(ref, {
         order_status: 'Cancelled',
@@ -873,6 +963,13 @@ export async function cancelCustomerOrder(order: Order) {
         ],
         updated_at: serverTimestamp(),
       });
+
+      if (trackingRef && trackingSnap?.exists()) {
+        transaction.update(trackingRef, {
+          order_status: 'Cancelled',
+          updated_at: serverTimestamp(),
+        });
+      }
     });
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `orders/${order.id}`);
@@ -1068,6 +1165,37 @@ export async function adminUpdateOrderStatus(
       ],
       updated_at: serverTimestamp(),
     });
+
+    const normalizedOrderNumber = order.order_number?.trim().toUpperCase();
+    if (normalizedOrderNumber) {
+      const trackingRef = doc(db, 'order_tracking', normalizedOrderNumber);
+      const trackingSnap = await getDoc(trackingRef);
+      if (trackingSnap.exists()) {
+        await updateDoc(trackingRef, {
+          order_status: newStatus,
+          updated_at: serverTimestamp(),
+        });
+      } else {
+        await setDoc(
+          trackingRef,
+          stripUndefined({
+            order_number: normalizedOrderNumber,
+            order_id: order.id,
+            user_id: order.user_id,
+            order_status: newStatus,
+            dispatched: Boolean(order.tracking_number),
+            ...(order.tracking_number
+              ? {
+                  tracking_number: order.tracking_number,
+                  courier_name: order.courier_name || 'Max Express UAE',
+                }
+              : {}),
+            created_at: serverTimestamp(),
+            updated_at: serverTimestamp(),
+          }),
+        );
+      }
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `orders/${order.id}`);
   }
@@ -1080,46 +1208,120 @@ export async function adminUpdateOrderTracking(
   actorEmail = 'staff',
 ) {
   const cleanTracking = trackingNumber.trim();
-  const cleanCourier = courierName.trim() || 'Max Express UAE';
+  const cleanCourier = (courierName.trim() || 'Max Express UAE').slice(0, 80);
   if (cleanTracking && !/^[A-Za-z0-9_-]{3,40}$/.test(cleanTracking)) {
     throw new Error(
       'Tracking ID must be 3–40 letters, numbers, hyphens, or underscores.',
     );
   }
 
+  const normalizedOrderNumber = order.order_number?.trim().toUpperCase();
+  const orderRef = doc(db, 'orders', order.id);
+
   try {
+    const latestSnap = await getDoc(orderRef);
+    const latestData = latestSnap.exists() ? (latestSnap.data() as Partial<Order>) : undefined;
+    const currentStatus: OrderStatus =
+      (latestData?.order_status as OrderStatus | undefined) || order.order_status;
+    const currentTimeline = Array.isArray(latestData?.timeline)
+      ? latestData.timeline
+      : order.timeline || [];
+
     if (!cleanTracking) {
-      await updateDoc(doc(db, 'orders', order.id), {
+      const clearedStatus: OrderStatus =
+        currentStatus === 'Shipped' ? 'Confirmed' : currentStatus;
+      await updateDoc(orderRef, {
+        order_status: clearedStatus,
         tracking_number: deleteField(),
         courier_name: deleteField(),
         timeline: [
-          ...(order.timeline || []).slice(-29),
+          ...currentTimeline.slice(-29),
           {
-            status: order.order_status,
-            note: 'Courier tracking ID cleared by staff.',
+            status: clearedStatus,
+            note: 'Courier tracking ID cleared by staff. Waiting for despatch.',
             timestamp: new Date().toISOString(),
             actor: actorEmail,
           },
         ],
         updated_at: serverTimestamp(),
       });
+
+      if (normalizedOrderNumber) {
+        const trackingRef = doc(db, 'order_tracking', normalizedOrderNumber);
+        const trackingSnap = await getDoc(trackingRef);
+        if (trackingSnap.exists()) {
+          await updateDoc(trackingRef, {
+            dispatched: false,
+            tracking_number: deleteField(),
+            courier_name: deleteField(),
+            order_status: clearedStatus,
+            updated_at: serverTimestamp(),
+          });
+        } else {
+          await setDoc(trackingRef, {
+            order_number: normalizedOrderNumber,
+            order_id: order.id,
+            user_id: latestData?.user_id || order.user_id,
+            order_status: clearedStatus,
+            dispatched: false,
+            created_at: serverTimestamp(),
+            updated_at: serverTimestamp(),
+          });
+        }
+      }
       return;
     }
 
-    await updateDoc(doc(db, 'orders', order.id), {
+    const shouldAdvanceToShipped = [
+      'Pending',
+      'Awaiting Payment',
+      'Confirmed',
+      'Processing',
+      'Packed',
+    ].includes(currentStatus);
+    const nextOrderStatus: OrderStatus = shouldAdvanceToShipped ? 'Shipped' : currentStatus;
+
+    await updateDoc(orderRef, {
+      order_status: nextOrderStatus,
       tracking_number: cleanTracking,
-      courier_name: cleanCourier.slice(0, 80),
+      courier_name: cleanCourier,
       timeline: [
-        ...(order.timeline || []).slice(-29),
+        ...currentTimeline.slice(-29),
         {
-          status: order.order_status,
-          note: `${cleanCourier} tracking #${cleanTracking} assigned by staff.`,
+          status: nextOrderStatus,
+          note: `Dispatched via ${cleanCourier}. Live delivery tracking is now active for Order ${normalizedOrderNumber || order.order_number}.`,
           timestamp: new Date().toISOString(),
           actor: actorEmail,
         },
       ],
       updated_at: serverTimestamp(),
     });
+
+    if (normalizedOrderNumber) {
+      const trackingRef = doc(db, 'order_tracking', normalizedOrderNumber);
+      const trackingSnap = await getDoc(trackingRef);
+      if (trackingSnap.exists()) {
+        await updateDoc(trackingRef, {
+          dispatched: true,
+          tracking_number: cleanTracking,
+          courier_name: cleanCourier,
+          order_status: nextOrderStatus,
+          updated_at: serverTimestamp(),
+        });
+      } else {
+        await setDoc(trackingRef, {
+          order_number: normalizedOrderNumber,
+          order_id: order.id,
+          user_id: latestData?.user_id || order.user_id,
+          order_status: nextOrderStatus,
+          dispatched: true,
+          tracking_number: cleanTracking,
+          courier_name: cleanCourier,
+          created_at: serverTimestamp(),
+          updated_at: serverTimestamp(),
+        });
+      }
+    }
   } catch (err) {
     handleFirestoreError(err, OperationType.UPDATE, `orders/${order.id}`);
   }
@@ -1258,15 +1460,74 @@ export async function adminBulkRestock(
 }
 
 export async function adminSaveStoreSettings(settings: StoreSettings) {
+  const safeNum = (value: unknown, fallback: number, max = 1_000_000) => {
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0) return fallback;
+    return Math.min(max, Math.round(n * 100) / 100);
+  };
   const clampedScrollSec = Number.isFinite(Number(settings.hero_scroll_seconds))
     ? Math.max(1, Math.min(30, Math.round(Number(settings.hero_scroll_seconds))))
     : 3;
+
+  const payload = stripUndefined({
+    brand_name:
+      (settings.brand_name || DEFAULT_STORE_SETTINGS.brand_name).trim().slice(0, 80) ||
+      DEFAULT_STORE_SETTINGS.brand_name,
+    domain:
+      (settings.domain || DEFAULT_STORE_SETTINGS.domain).trim().slice(0, 120) ||
+      DEFAULT_STORE_SETTINGS.domain,
+    tagline: (settings.tagline || DEFAULT_STORE_SETTINGS.tagline).trim().slice(0, 180),
+    currency_code:
+      (settings.currency_code || DEFAULT_STORE_SETTINGS.currency_code).trim().slice(0, 8) ||
+      DEFAULT_STORE_SETTINGS.currency_code,
+    vat_rate_percent: Math.min(
+      30,
+      safeNum(settings.vat_rate_percent, DEFAULT_STORE_SETTINGS.vat_rate_percent, 30),
+    ),
+    free_shipping_threshold: safeNum(
+      settings.free_shipping_threshold,
+      DEFAULT_STORE_SETTINGS.free_shipping_threshold,
+    ),
+    standard_shipping_fee: safeNum(
+      settings.standard_shipping_fee,
+      DEFAULT_STORE_SETTINGS.standard_shipping_fee,
+    ),
+    express_shipping_fee: safeNum(
+      settings.express_shipping_fee,
+      DEFAULT_STORE_SETTINGS.express_shipping_fee,
+    ),
+    same_day_shipping_fee: safeNum(
+      settings.same_day_shipping_fee,
+      DEFAULT_STORE_SETTINGS.same_day_shipping_fee ?? 45,
+    ),
+    cod_enabled: Boolean(settings.cod_enabled),
+    online_gateway_enabled: settings.online_gateway_enabled ?? true,
+    restricted_medicine_sales_enabled: Boolean(settings.restricted_medicine_sales_enabled),
+    support_email: (settings.support_email || '').trim().slice(0, 120),
+    support_phone: (settings.support_phone || '').trim().slice(0, 40),
+    default_country: (settings.default_country || DEFAULT_STORE_SETTINGS.default_country)
+      .trim()
+      .slice(0, 64),
+    emirates: Array.isArray(settings.emirates)
+      ? settings.emirates
+          .map((e) => String(e).trim().slice(0, 64))
+          .filter(Boolean)
+          .slice(0, 20)
+      : DEFAULT_STORE_SETTINGS.emirates,
+    hero_scroll_seconds: clampedScrollSec,
+    telegram_chat_id:
+      typeof settings.telegram_chat_id === 'string'
+        ? settings.telegram_chat_id.trim().slice(0, 200)
+        : '',
+    telegram_chat_id_2:
+      typeof settings.telegram_chat_id_2 === 'string'
+        ? settings.telegram_chat_id_2.trim().slice(0, 200)
+        : '',
+  });
+
   try {
     await setDoc(doc(db, 'settings', 'store'), {
-      ...stripUndefined({
-        ...settings,
-        hero_scroll_seconds: clampedScrollSec,
-      }),
+      ...payload,
       updated_at: serverTimestamp(),
     });
   } catch (err) {

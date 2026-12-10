@@ -1,16 +1,34 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import React, { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { Link, useSearchParams } from 'react-router-dom';
 import { useForm } from 'react-hook-form';
 import { zodResolver } from '@hookform/resolvers/zod';
 import { z } from 'zod';
-import { CheckCircle2, FileUp, Lock, ShieldAlert, Truck } from 'lucide-react';
+import {
+  CheckCircle2,
+  Clock,
+  CreditCard,
+  ExternalLink,
+  FileUp,
+  Loader2,
+  Lock,
+  RefreshCw,
+  ShieldAlert,
+  ShieldCheck,
+  Truck,
+  XCircle,
+} from 'lucide-react';
 import { useStore } from '../context/StoreContext';
 import {
   CheckoutValidationResponse,
   createPaymentIntentOnServer,
   dispatchNotificationEmail,
+  dispatchPrescriptionNotification,
+  fetchPaymentGatewayConfig,
+  type PaymentGatewayConfigStatus,
   uploadPrescriptionToPrivateStorage,
   validateCheckoutOnServer,
+  verifyPaymentOnServer,
+  type VerifyPaymentResponse,
 } from '../services/apiClient';
 import {
   createPrescriptionRecord,
@@ -25,7 +43,86 @@ import {
   validateMeaningfulText,
 } from '../utils/checkoutValidation';
 import { DeliveryLocationPicker } from '../components/checkout/DeliveryLocationPicker';
-import type { CustomerAddress, Prescription } from '../types/petdrop';
+import { BOOTSTRAP_ADMIN_EMAIL } from '../firebase/client';
+import type { CustomerAddress, OrderStatus, PaymentStatus, Prescription } from '../types/petdrop';
+
+export interface CheckoutPageProps {
+  pendingPollIntervalMs?: number;
+  pendingTimeoutMs?: number;
+  onRedirectToGateway?: (url: string) => void;
+}
+
+export function redirectToPaymentGateway(url: string) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (window.top && window.top !== window) {
+      window.top.location.href = url;
+      return;
+    }
+  } catch {
+    // Cross-origin frame fallback
+  }
+  window.location.assign(url);
+}
+
+interface PendingCardCheckoutSession {
+  orderNumber: string;
+  idempotencyKey: string;
+  userId: string;
+  items: CheckoutValidationResponse['items'];
+  customerSnapshot: { name: string; email: string; phone: string };
+  shippingAddressSnapshot: Omit<CustomerAddress, 'id' | 'user_id' | 'is_default'>;
+  deliveryMethod: 'standard' | 'express' | 'same_day';
+  subtotal: number;
+  discount: number;
+  couponCode?: string;
+  shippingFee: number;
+  tax: number;
+  total: number;
+  currency: string;
+  requiresPrescription: boolean;
+  prescriptionId?: string;
+  serverSignature: string;
+  intentId: string;
+  gatewayProvider: string;
+  gatewayReference?: string;
+  gatewayCurrency?: string;
+  gatewayAmount?: number;
+  gatewayState?: string;
+  sandboxMode?: boolean;
+  ngeniusConfigured?: boolean;
+  paymentUrl?: string;
+  telegramChatId?: string;
+  telegramChatId2?: string;
+  orderFinalized?: boolean;
+  finalizedOrderId?: string;
+}
+
+const PENDING_SESSION_KEY = 'petdrop_ngenius_pending';
+
+function readPendingCardSession(): PendingCardCheckoutSession | null {
+  if (typeof window === 'undefined') return null;
+  try {
+    const raw = window.sessionStorage.getItem(PENDING_SESSION_KEY);
+    if (!raw) return null;
+    return JSON.parse(raw) as PendingCardCheckoutSession;
+  } catch {
+    return null;
+  }
+}
+
+function writePendingCardSession(session: PendingCardCheckoutSession | null) {
+  if (typeof window === 'undefined') return;
+  try {
+    if (!session) {
+      window.sessionStorage.removeItem(PENDING_SESSION_KEY);
+      return;
+    }
+    window.sessionStorage.setItem(PENDING_SESSION_KEY, JSON.stringify(session));
+  } catch {
+    // Non-fatal
+  }
+}
 
 const checkoutSchema = z.object({
   full_name: z.string().superRefine((val, ctx) => {
@@ -82,7 +179,11 @@ const checkoutSchema = z.object({
 
 type CheckoutFormValues = z.infer<typeof checkoutSchema>;
 
-export function CheckoutPage() {
+export function CheckoutPage({
+  pendingPollIntervalMs = 3000,
+  pendingTimeoutMs = 60000,
+  onRedirectToGateway = redirectToPaymentGateway,
+}: CheckoutPageProps = {}) {
   const [searchParams] = useSearchParams();
   const {
     user,
@@ -95,6 +196,47 @@ export function CheckoutPage() {
   } = useStore();
 
   const [step, setStep] = useState<1 | 2 | 3 | 4>(1);
+  const checkoutTopRef = useRef<HTMLDivElement>(null);
+
+  const scrollToCheckoutUpper = useCallback((smooth = true) => {
+    if (typeof window === 'undefined') return;
+    try {
+      if (checkoutTopRef.current) {
+        const rect = checkoutTopRef.current.getBoundingClientRect();
+        const targetY = Math.max(0, (window.scrollY ?? window.pageYOffset ?? 0) + rect.top - 80);
+        if (typeof window.scrollTo === 'function') {
+          window.scrollTo({
+            top: targetY,
+            behavior: smooth ? 'smooth' : 'auto',
+          });
+        }
+        if (typeof checkoutTopRef.current.scrollIntoView === 'function') {
+          checkoutTopRef.current.scrollIntoView({
+            behavior: smooth ? 'smooth' : 'auto',
+            block: 'start',
+          });
+        }
+      } else if (typeof window.scrollTo === 'function') {
+        window.scrollTo({
+          top: 0,
+          behavior: smooth ? 'smooth' : 'auto',
+        });
+      }
+    } catch {
+      if (typeof window.scrollTo === 'function') {
+        window.scrollTo(0, 0);
+      }
+    }
+  }, []);
+
+  // When step changes (e.g. from 1 to 2, or 2 to 3, or backwards), scroll immediately to the upper section
+  useEffect(() => {
+    const timer = setTimeout(() => {
+      scrollToCheckoutUpper(true);
+    }, 15);
+    return () => clearTimeout(timer);
+  }, [step, scrollToCheckoutUpper]);
+
   const [savedAddresses, setSavedAddresses] = useState<CustomerAddress[]>([]);
   const [couponCode, setCouponCode] = useState(searchParams.get('coupon') || '');
   const [idempotencyKey] = useState(
@@ -112,7 +254,7 @@ export function CheckoutPage() {
   const [approvedRx, setApprovedRx] = useState<Prescription | null>(null);
   const [rxUploading, setRxUploading] = useState(false);
 
-  // Confirmed receipt state
+  // Finalized confirmed order receipt state (COD or Paid online payment)
   const [confirmedOrder, setConfirmedOrder] = useState<{
     orderId: string;
     orderNumber: string;
@@ -120,7 +262,41 @@ export function CheckoutPage() {
     currency: string;
     paymentStatus: string;
     intentId: string;
+    paymentMethod: 'cod' | 'card_gateway';
+    provider: string;
+    gatewayReference?: string;
+    gatewayCurrency?: string;
+    gatewayAmount?: number;
+    gatewayState?: string;
+    sandboxMode?: boolean;
+    ngeniusConfigured?: boolean;
+    cardScheme?: string;
+    cardPan?: string;
+    resultMessage?: string;
   } | null>(null);
+
+  // Deferred card checkout states (when payment has not yet been confirmed)
+  const [redirectingSession, setRedirectingSession] =
+    useState<PendingCardCheckoutSession | null>(null);
+  const [localSimulatorSession, setLocalSimulatorSession] =
+    useState<PendingCardCheckoutSession | null>(null);
+  const [cancelledOrderReason, setCancelledOrderReason] = useState<{
+    orderNumber?: string;
+    reason: string;
+  } | null>(null);
+
+  const [gatewayConfig, setGatewayConfig] = useState<PaymentGatewayConfigStatus | null>(null);
+  const [verifyingPayment, setVerifyingPayment] = useState(false);
+  const [returnVerifyResult, setReturnVerifyResult] = useState<VerifyPaymentResponse | null>(null);
+  const [returnVerifyError, setReturnVerifyError] = useState<string | null>(null);
+  const [pendingRemainingMs, setPendingRemainingMs] = useState<number>(pendingTimeoutMs);
+  const [gatewayNotice, setGatewayNotice] = useState<{
+    message: string;
+    canFallbackSimulation?: boolean;
+    canSwitchToCod?: boolean;
+  } | null>(null);
+
+  const finalizedIntentRef = useRef<string | null>(null);
 
   const requiresPrescription = useMemo(
     () => cart.some((item) => item.prescription_required),
@@ -143,7 +319,7 @@ export function CheckoutPage() {
     defaultValues: {
       full_name: user?.displayName || '',
       email: user?.email || '',
-      phone: '',
+      phone: '+971 ',
       country: settings.default_country || 'United Arab Emirates',
       emirate: settings.emirates[1] || 'Dubai',
       city: '',
@@ -156,41 +332,395 @@ export function CheckoutPage() {
 
   const watchedDelivery = watch('delivery_method');
   const watchedEmirate = watch('emirate');
+  const watchedPaymentMethod = watch('payment_method');
+
+  const userUid = user?.uid || '';
+  const userEmail = user?.email || '';
+  const userDisplayName = user?.displayName || '';
 
   useEffect(() => {
-    if (user) {
-      setValue('email', user.email || '');
-      if (user.displayName) setValue('full_name', user.displayName);
-      void listUserAddresses(user.uid).then((addrs) => {
-        setSavedAddresses(addrs);
-        const def = addrs.find((a) => a.is_default) || addrs[0];
-        if (def) {
-          setValue('full_name', def.full_name);
-          setValue('phone', def.phone);
-          setValue('country', def.country);
-          setValue('emirate', def.emirate);
-          setValue('city', def.city);
-          setValue('area', def.area || '');
-          setValue('street', def.street);
-          setValue('building', def.building || '');
-          setValue('apartment', def.apartment || '');
-          setValue('postal_code', def.postal_code || '');
-          setValue('delivery_instructions', def.delivery_instructions || '');
-        }
+    if (!userUid) return;
+    setValue('email', userEmail);
+    if (userDisplayName) setValue('full_name', userDisplayName);
+    let active = true;
+    void listUserAddresses(userUid).then((addrs) => {
+      if (!active) return;
+      setSavedAddresses(addrs);
+      const def = addrs.find((a) => a.is_default) || addrs[0];
+      if (def) {
+        setValue('full_name', def.full_name);
+        setValue('phone', def.phone);
+        setValue('country', def.country);
+        setValue('emirate', def.emirate);
+        setValue('city', def.city);
+        setValue('area', def.area || '');
+        setValue('street', def.street);
+        setValue('building', def.building || '');
+        setValue('apartment', def.apartment || '');
+        setValue('postal_code', def.postal_code || '');
+        setValue('delivery_instructions', def.delivery_instructions || '');
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [userUid, userEmail, userDisplayName, setValue]);
+
+  useEffect(() => {
+    if (!userUid || typeof fetchPaymentGatewayConfig !== 'function') return;
+    let active = true;
+    void fetchPaymentGatewayConfig()
+      .then((cfg) => {
+        if (active) setGatewayConfig(cfg);
+      })
+      .catch(() => {
+        // Non-fatal fallback
       });
+    return () => {
+      active = false;
+    };
+  }, [userUid]);
+
+  const paymentReturnMode = searchParams.get('payment_return');
+  const paymentReturnRef = searchParams.get('ref') || searchParams.get('gateway_reference') || '';
+  const paymentReturnIntentId = searchParams.get('intent_id') || '';
+  const paymentReturnOrderNumber = searchParams.get('order_number') || '';
+
+  const finalizePaidCardOrder = useCallback(
+    async (session: PendingCardCheckoutSession, verifyRes: VerifyPaymentResponse) => {
+      if (session.orderFinalized && session.finalizedOrderId) {
+        setConfirmedOrder({
+          orderId: session.finalizedOrderId,
+          orderNumber: session.orderNumber,
+          total: session.total,
+          currency: session.currency,
+          paymentStatus: 'Paid',
+          intentId: session.intentId,
+          paymentMethod: 'card_gateway',
+          provider: session.gatewayProvider,
+          gatewayReference: verifyRes.gateway_reference || session.gatewayReference,
+          gatewayCurrency: session.gatewayCurrency,
+          gatewayAmount: session.gatewayAmount,
+          gatewayState: verifyRes.gateway_state || session.gatewayState,
+          sandboxMode: verifyRes.sandbox_mode ?? session.sandboxMode,
+          ngeniusConfigured: verifyRes.ngenius_configured ?? session.ngeniusConfigured,
+          cardScheme: verifyRes.card_scheme,
+          cardPan: verifyRes.card_pan,
+          resultMessage: verifyRes.result_message || verifyRes.note,
+        });
+        setLocalSimulatorSession(null);
+        setRedirectingSession(null);
+        setStep(4);
+        return;
+      }
+
+      if (finalizedIntentRef.current === session.intentId) {
+        return;
+      }
+      finalizedIntentRef.current = session.intentId;
+
+      try {
+        const orderId = await placeTransactionalOrder({
+          userId: session.userId,
+          orderNumber: session.orderNumber,
+          idempotencyKey: session.idempotencyKey,
+          items: session.items,
+          customerSnapshot: session.customerSnapshot,
+          shippingAddressSnapshot: session.shippingAddressSnapshot,
+          deliveryMethod: session.deliveryMethod,
+          paymentMethod: 'card_gateway',
+          paymentStatus: 'Paid' as PaymentStatus,
+          orderStatus: 'Confirmed' as OrderStatus,
+          gatewayProvider: session.gatewayProvider,
+          subtotal: session.subtotal,
+          discount: session.discount,
+          couponCode: session.couponCode,
+          shippingFee: session.shippingFee,
+          tax: session.tax,
+          total: session.total,
+          currency: session.currency,
+          requiresPrescription: session.requiresPrescription,
+          prescriptionId: session.prescriptionId,
+          serverSignature: session.serverSignature,
+          intentId: session.intentId,
+        });
+
+        writePendingCardSession({
+          ...session,
+          orderFinalized: true,
+          finalizedOrderId: orderId,
+        });
+
+        await dispatchNotificationEmail({
+          recipient_email: session.customerSnapshot.email,
+          subject: `PetDrop Order Confirmation ${session.orderNumber}`,
+          event_type: 'order_created',
+          order: {
+            order_number: session.orderNumber,
+            customer_name: session.customerSnapshot.name,
+            customer_email: session.customerSnapshot.email,
+            customer_phone: session.customerSnapshot.phone,
+            delivery_method: session.deliveryMethod,
+            payment_method: 'card_gateway',
+            payment_status: 'Paid',
+            gateway_reference: verifyRes.gateway_reference || session.gatewayReference,
+            card_scheme: verifyRes.card_scheme,
+            card_pan: verifyRes.card_pan,
+            shipping_address: {
+              emirate: session.shippingAddressSnapshot.emirate,
+              city: session.shippingAddressSnapshot.city,
+              area: session.shippingAddressSnapshot.area,
+              street: session.shippingAddressSnapshot.street,
+              building: session.shippingAddressSnapshot.building,
+              apartment: session.shippingAddressSnapshot.apartment,
+              delivery_instructions: session.shippingAddressSnapshot.delivery_instructions,
+              lat: session.shippingAddressSnapshot.lat,
+              lng: session.shippingAddressSnapshot.lng,
+            },
+            items: session.items.map((item) => ({
+              name: item.name,
+              variant_label: item.variant_label,
+              sku: item.sku,
+              quantity: item.quantity,
+              unit_price: item.unit_price,
+              line_total: item.line_total,
+            })),
+            subtotal: session.subtotal,
+            discount: session.discount,
+            coupon_code: session.couponCode,
+            shipping_fee: session.shippingFee,
+            tax: session.tax,
+            total: session.total,
+            currency: session.currency,
+            requires_prescription: session.requiresPrescription,
+            prescription_id: session.prescriptionId,
+          },
+          telegram_chat_id: session.telegramChatId || settings.telegram_chat_id || undefined,
+          telegram_chat_id_2: session.telegramChatId2 || settings.telegram_chat_id_2 || undefined,
+        });
+
+        clearCart();
+        setLocalSimulatorSession(null);
+        setRedirectingSession(null);
+        setConfirmedOrder({
+          orderId,
+          orderNumber: session.orderNumber,
+          total: session.total,
+          currency: session.currency,
+          paymentStatus: 'Paid',
+          intentId: session.intentId,
+          paymentMethod: 'card_gateway',
+          provider: session.gatewayProvider,
+          gatewayReference: verifyRes.gateway_reference || session.gatewayReference,
+          gatewayCurrency: session.gatewayCurrency,
+          gatewayAmount: session.gatewayAmount,
+          gatewayState: verifyRes.gateway_state || session.gatewayState,
+          sandboxMode: verifyRes.sandbox_mode ?? session.sandboxMode,
+          ngeniusConfigured: verifyRes.ngenius_configured ?? session.ngeniusConfigured,
+          cardScheme: verifyRes.card_scheme,
+          cardPan: verifyRes.card_pan,
+          resultMessage: verifyRes.result_message || verifyRes.note,
+        });
+        setStep(4);
+        pushToast(`Payment confirmed! Order ${session.orderNumber} created.`);
+      } catch (err) {
+        finalizedIntentRef.current = null;
+        throw err;
+      }
+    },
+    [clearCart, pushToast, settings.telegram_chat_id, settings.telegram_chat_id_2],
+  );
+
+  const finalizePaidCardOrderRef = useRef(finalizePaidCardOrder);
+  finalizePaidCardOrderRef.current = finalizePaidCardOrder;
+
+  // Handle N-Genius return URL verification + pending polling + timeout cancellation
+  useEffect(() => {
+    if (paymentReturnMode === 'cancelled') {
+      const pending = readPendingCardSession();
+      setCancelledOrderReason({
+        orderNumber: paymentReturnOrderNumber || pending?.orderNumber,
+        reason: 'Order cancelled — payment was not completed on the payment page.',
+      });
+      return;
     }
-  }, [user, setValue]);
+
+    if (
+      paymentReturnMode !== 'ngenius' ||
+      !userUid ||
+      typeof verifyPaymentOnServer !== 'function'
+    ) {
+      return;
+    }
+
+    const pending = readPendingCardSession();
+    if (pending?.orderFinalized && pending.finalizedOrderId) {
+      setConfirmedOrder({
+        orderId: pending.finalizedOrderId,
+        orderNumber: pending.orderNumber,
+        total: pending.total,
+        currency: pending.currency,
+        paymentStatus: 'Paid',
+        intentId: pending.intentId,
+        paymentMethod: 'card_gateway',
+        provider: pending.gatewayProvider,
+        gatewayReference: pending.gatewayReference,
+        gatewayState: pending.gatewayState,
+        sandboxMode: pending.sandboxMode,
+        ngeniusConfigured: pending.ngeniusConfigured,
+      });
+      setStep(4);
+      return;
+    }
+
+    const targetIntentId = paymentReturnIntentId || pending?.intentId || '';
+    const targetRef = paymentReturnRef || pending?.gatewayReference || '';
+    if (!targetIntentId && !targetRef) {
+      setReturnVerifyError('Missing N-Genius payment reference in return URL.');
+      return;
+    }
+
+    let cancelled = false;
+    const timeoutDurationMs = Math.max(200, pendingTimeoutMs);
+    const deadline = Date.now() + timeoutDurationMs;
+    setPendingRemainingMs(timeoutDurationMs);
+
+    let pollTimer: ReturnType<typeof setInterval> | null = null;
+    let countdownTimer: ReturnType<typeof setInterval> | null = null;
+    let deadlineTimer: ReturnType<typeof setTimeout> | null = null;
+
+    const clearTimers = () => {
+      if (pollTimer) {
+        clearInterval(pollTimer);
+        pollTimer = null;
+      }
+      if (countdownTimer) {
+        clearInterval(countdownTimer);
+        countdownTimer = null;
+      }
+      if (deadlineTimer) {
+        clearTimeout(deadlineTimer);
+        deadlineTimer = null;
+      }
+    };
+
+    const triggerTimeoutCancellation = (orderRefFromVerify?: string) => {
+      if (cancelled) return;
+      clearTimers();
+      setPendingRemainingMs(0);
+      setCancelledOrderReason((prev) =>
+        prev || {
+          orderNumber: paymentReturnOrderNumber || orderRefFromVerify || pending?.orderNumber,
+          reason:
+            'Order cancelled — payment was not completed within the confirmation window.',
+        },
+      );
+    };
+
+    const runCheck = async () => {
+      if (cancelled) return;
+      setVerifyingPayment(true);
+      setReturnVerifyError(null);
+      try {
+        const res = await verifyPaymentOnServer({
+          ...(targetIntentId ? { intent_id: targetIntentId } : {}),
+          ...(targetRef ? { gateway_reference: targetRef } : {}),
+        });
+        if (cancelled) return;
+        setReturnVerifyResult(res);
+
+        if (res.status === 'Paid') {
+          clearTimers();
+          if (pending && Array.isArray(pending.items) && pending.items.length > 0) {
+            await finalizePaidCardOrderRef.current(pending, res);
+          }
+          return;
+        }
+
+        if (res.status === 'Failed') {
+          clearTimers();
+          setCancelledOrderReason({
+            orderNumber: paymentReturnOrderNumber || res.order_id || pending?.orderNumber,
+            reason:
+              res.note ||
+              res.result_message ||
+              'Order cancelled — payment was declined or not completed.',
+          });
+          return;
+        }
+
+        if (Date.now() >= deadline) {
+          triggerTimeoutCancellation(res.order_id);
+        }
+      } catch (err) {
+        if (cancelled) return;
+        setReturnVerifyError(
+          err instanceof Error ? err.message : 'Unable to verify N-Genius payment status.',
+        );
+      } finally {
+        if (!cancelled) setVerifyingPayment(false);
+      }
+    };
+
+    void runCheck();
+
+    const tickMs = timeoutDurationMs < 2000 ? 50 : 1000;
+    countdownTimer = setInterval(() => {
+      if (cancelled) return;
+      const left = Math.max(0, deadline - Date.now());
+      setPendingRemainingMs(left);
+      if (left <= 0) {
+        triggerTimeoutCancellation();
+      }
+    }, tickMs);
+
+    pollTimer = setInterval(() => {
+      if (cancelled) return;
+      if (Date.now() >= deadline) {
+        triggerTimeoutCancellation();
+        return;
+      }
+      void runCheck();
+    }, Math.max(50, pendingPollIntervalMs));
+
+    deadlineTimer = setTimeout(() => {
+      triggerTimeoutCancellation();
+    }, timeoutDurationMs);
+
+    return () => {
+      cancelled = true;
+      clearTimers();
+    };
+  }, [
+    paymentReturnMode,
+    paymentReturnRef,
+    paymentReturnIntentId,
+    paymentReturnOrderNumber,
+    userUid,
+    pendingPollIntervalMs,
+    pendingTimeoutMs,
+  ]);
+
+  const rxProductIdsKey = useMemo(
+    () =>
+      cart
+        .filter((i) => i.prescription_required)
+        .map((i) => i.product_id)
+        .sort()
+        .join(','),
+    [cart],
+  );
 
   useEffect(() => {
-    if (!user || !requiresPrescription) {
+    if (!userUid || !requiresPrescription) {
       setApprovedRx(null);
       return;
     }
-    const rxProductIds = new Set(
-      cart.filter((i) => i.prescription_required).map((i) => i.product_id),
-    );
-    void listUserPrescriptions(user.uid)
+    const rxProductIds = new Set(rxProductIdsKey ? rxProductIdsKey.split(',') : []);
+    let active = true;
+    void listUserPrescriptions(userUid)
       .then((list) => {
+        if (!active) return;
         const match =
           list.find(
             (rx) =>
@@ -205,7 +735,10 @@ export function CheckoutPage() {
       .catch(() => {
         // Non-fatal
       });
-  }, [user, requiresPrescription, cart]);
+    return () => {
+      active = false;
+    };
+  }, [userUid, requiresPrescription, rxProductIdsKey]);
 
   const handleRxFileUpload = async (e: React.ChangeEvent<HTMLInputElement>) => {
     const file = e.target.files?.[0];
@@ -234,13 +767,34 @@ export function CheckoutPage() {
             maxOutputBytes: 620 * 1024,
           });
 
-      const uploaded = await uploadPrescriptionToPrivateStorage(payload);
+      const rxProductNames =
+        cart
+          .filter((i) => i.prescription_required)
+          .map((i) => i.name)
+          .join(', ') || undefined;
+      const customerFullName = getValues('full_name') || user.displayName || undefined;
+      const customerPhone = getValues('phone') || undefined;
+      const customerEmail = getValues('email') || user.email || undefined;
+
+      const uploaded = await uploadPrescriptionToPrivateStorage({
+        ...payload,
+        pet_name: rxPetName.trim(),
+        pet_species: rxSpecies,
+        clinic_name: rxClinic.trim() || undefined,
+        product_name: rxProductNames,
+        customer_name: customerFullName,
+        customer_email: customerEmail,
+        customer_phone: customerPhone,
+        telegram_chat_id: settings.telegram_chat_id,
+        telegram_chat_id_2: settings.telegram_chat_id_2,
+      });
 
       await createPrescriptionRecord(uploaded.id, {
         user_id: user.uid,
         pet_name: rxPetName.trim(),
         pet_species: rxSpecies,
         clinic_name: rxClinic.trim() || undefined,
+        product_name: rxProductNames,
         file_name: uploaded.file_name,
         file_mime: uploaded.file_mime,
         file_size_bytes: uploaded.file_size_bytes,
@@ -248,6 +802,23 @@ export function CheckoutPage() {
         status: 'Uploaded',
       });
       setRxUploadedId(uploaded.id);
+
+      void dispatchPrescriptionNotification({
+        prescription_id: uploaded.id,
+        pet_name: rxPetName.trim(),
+        pet_species: rxSpecies,
+        clinic_name: rxClinic.trim() || undefined,
+        product_name: rxProductNames,
+        file_name: uploaded.file_name,
+        file_mime: uploaded.file_mime,
+        file_size_bytes: uploaded.file_size_bytes,
+        customer_name: customerFullName,
+        customer_email: customerEmail,
+        customer_phone: customerPhone,
+        telegram_chat_id: settings.telegram_chat_id,
+        telegram_chat_id_2: settings.telegram_chat_id_2,
+      });
+
       pushToast('Prescription uploaded securely to private verification storage.');
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Prescription upload failed.', 'error');
@@ -275,10 +846,12 @@ export function CheckoutPage() {
         free_shipping_threshold: settings.free_shipping_threshold,
         standard_shipping_fee: settings.standard_shipping_fee,
         express_shipping_fee: settings.express_shipping_fee,
+        same_day_shipping_fee: settings.same_day_shipping_fee ?? 45,
         prescription_id: rxUploadedId || undefined,
       });
       setServerQuote(quote);
       setStep(3);
+      scrollToCheckoutUpper(true);
     } catch (err) {
       pushToast(err instanceof Error ? err.message : 'Could not validate checkout.', 'error');
     } finally {
@@ -286,45 +859,170 @@ export function CheckoutPage() {
     }
   };
 
-  const onConfirmOrder = async (values: CheckoutFormValues) => {
+  const onConfirmOrder = async (
+    values: CheckoutFormValues,
+    forceSimulation: boolean | React.BaseSyntheticEvent = false,
+  ) => {
     if (!user || !serverQuote) return;
+    const shouldSimulate = typeof forceSimulation === 'boolean' ? forceSimulation : false;
     setPlacingOrder(true);
+    setGatewayNotice(null);
+    setCancelledOrderReason(null);
     try {
       const orderNumber = `PD-${Date.now().toString().slice(-6)}`;
+      const nameParts = values.full_name.trim().split(/\s+/);
+      const firstName = nameParts[0] || '';
+      const lastName = nameParts.slice(1).join(' ') || firstName;
+      const appOrigin =
+        typeof window !== 'undefined' && window.location.origin
+          ? window.location.origin
+          : 'http://localhost:3000';
+
+      const shippingAddressSnapshot: Omit<CustomerAddress, 'id' | 'user_id' | 'is_default'> = {
+        full_name: values.full_name,
+        phone: values.phone,
+        country: values.country,
+        emirate: values.emirate,
+        city: values.city,
+        area: values.area,
+        street: values.street,
+        building: values.building,
+        apartment: values.apartment,
+        postal_code: values.postal_code,
+        delivery_instructions: values.delivery_instructions,
+        ...(pinnedCoords ? { lat: pinnedCoords.lat, lng: pinnedCoords.lng } : {}),
+      };
+
       const paymentIntent = await createPaymentIntentOnServer({
         order_id: orderNumber,
         amount: serverQuote.total,
         currency: serverQuote.currency,
-        provider: values.payment_method === 'cod' ? 'cod' : 'uae_gateway_sandbox',
+        provider: values.payment_method === 'cod' ? 'cod' : 'network_international',
         idempotency_key: idempotencyKey,
+        customer_email: values.email,
+        force_simulation: shouldSimulate,
+        redirect_url: `${appOrigin}/checkout?payment_return=ngenius&order_number=${encodeURIComponent(orderNumber)}`,
+        cancel_url: `${appOrigin}/checkout?payment_return=cancelled&order_number=${encodeURIComponent(orderNumber)}`,
+        billing_address: {
+          firstName,
+          lastName,
+          address1: values.street,
+          city: values.city,
+          countryCode: 'ARE',
+        },
       });
 
-      const orderId = await placeTransactionalOrder({
-        userId: user.uid,
+      // Cash on Delivery: Generate Order ID + save Firestore order + send Telegram immediately
+      if (values.payment_method === 'cod') {
+        const orderId = await placeTransactionalOrder({
+          userId: user.uid,
+          orderNumber,
+          idempotencyKey,
+          items: serverQuote.items,
+          customerSnapshot: {
+            name: values.full_name,
+            email: values.email,
+            phone: values.phone,
+          },
+          shippingAddressSnapshot,
+          deliveryMethod: values.delivery_method,
+          paymentMethod: 'cod',
+          paymentStatus: 'Pending',
+          orderStatus: 'Pending',
+          gatewayProvider: paymentIntent.provider,
+          subtotal: serverQuote.subtotal,
+          discount: serverQuote.discount,
+          couponCode: serverQuote.coupon_code,
+          shippingFee: serverQuote.shipping_fee,
+          tax: serverQuote.tax,
+          total: serverQuote.total,
+          currency: serverQuote.currency,
+          requiresPrescription: serverQuote.requires_prescription,
+          prescriptionId: rxUploadedId || undefined,
+          serverSignature: serverQuote.server_signature,
+          intentId: paymentIntent.intent_id || `pi_fallback_${idempotencyKey}`,
+        });
+
+        await dispatchNotificationEmail({
+          recipient_email: values.email,
+          subject: `PetDrop Order Confirmation ${orderNumber}`,
+          event_type: 'order_created',
+          order: {
+            order_number: orderNumber,
+            customer_name: values.full_name,
+            customer_email: values.email,
+            customer_phone: values.phone,
+            delivery_method: values.delivery_method,
+            payment_method: 'cod',
+            payment_status: paymentIntent.status || 'Pending',
+            shipping_address: {
+              emirate: values.emirate,
+              city: values.city,
+              area: values.area,
+              street: values.street,
+              building: values.building,
+              apartment: values.apartment,
+              delivery_instructions: values.delivery_instructions,
+              lat: shippingAddressSnapshot.lat,
+              lng: shippingAddressSnapshot.lng,
+            },
+            items: serverQuote.items.map((item) => ({
+              name: item.name,
+              variant_label: item.variant_label,
+              sku: item.sku,
+              quantity: item.quantity,
+              unit_price: item.unit_price,
+              line_total: item.line_total,
+            })),
+            subtotal: serverQuote.subtotal,
+            discount: serverQuote.discount,
+            coupon_code: serverQuote.coupon_code,
+            shipping_fee: serverQuote.shipping_fee,
+            tax: serverQuote.tax,
+            total: serverQuote.total,
+            currency: serverQuote.currency,
+            requires_prescription: serverQuote.requires_prescription,
+            prescription_id: rxUploadedId || undefined,
+          },
+          telegram_chat_id: settings.telegram_chat_id || undefined,
+          telegram_chat_id_2: settings.telegram_chat_id_2 || undefined,
+        });
+
+        clearCart();
+        setConfirmedOrder({
+          orderId,
+          orderNumber,
+          total: serverQuote.total,
+          currency: serverQuote.currency,
+          paymentStatus: paymentIntent.status || 'Pending',
+          intentId: paymentIntent.intent_id,
+          paymentMethod: 'cod',
+          provider: paymentIntent.provider,
+        });
+        setStep(4);
+        pushToast(`Order ${orderNumber} placed successfully.`);
+        return;
+      }
+
+      // Online Card Payment: Save pending checkout state & wait for payment confirmation before generating order or sending Telegram
+      const safePaymentUrl =
+        typeof paymentIntent.payment_url === 'string' &&
+        paymentIntent.payment_url.startsWith('https://')
+          ? paymentIntent.payment_url
+          : undefined;
+
+      const pendingSession: PendingCardCheckoutSession = {
         orderNumber,
         idempotencyKey,
+        userId: user.uid,
         items: serverQuote.items,
         customerSnapshot: {
           name: values.full_name,
           email: values.email,
           phone: values.phone,
         },
-        shippingAddressSnapshot: {
-          full_name: values.full_name,
-          phone: values.phone,
-          country: values.country,
-          emirate: values.emirate,
-          city: values.city,
-          area: values.area,
-          street: values.street,
-          building: values.building,
-          apartment: values.apartment,
-          postal_code: values.postal_code,
-          delivery_instructions: values.delivery_instructions,
-          ...(pinnedCoords ? { lat: pinnedCoords.lat, lng: pinnedCoords.lng } : {}),
-        },
+        shippingAddressSnapshot,
         deliveryMethod: values.delivery_method,
-        paymentMethod: values.payment_method,
         subtotal: serverQuote.subtotal,
         discount: serverQuote.discount,
         couponCode: serverQuote.coupon_code,
@@ -336,75 +1034,107 @@ export function CheckoutPage() {
         prescriptionId: rxUploadedId || undefined,
         serverSignature: serverQuote.server_signature,
         intentId: paymentIntent.intent_id,
-      });
+        gatewayProvider: paymentIntent.provider,
+        gatewayReference: paymentIntent.gateway_reference,
+        gatewayCurrency: paymentIntent.gateway_currency,
+        gatewayAmount: paymentIntent.gateway_amount,
+        gatewayState: paymentIntent.gateway_state,
+        sandboxMode: paymentIntent.sandbox_mode,
+        ngeniusConfigured: paymentIntent.ngenius_configured,
+        paymentUrl: safePaymentUrl,
+        telegramChatId: settings.telegram_chat_id || undefined,
+        telegramChatId2: settings.telegram_chat_id_2 || undefined,
+        orderFinalized: false,
+      };
 
-      await dispatchNotificationEmail({
-        recipient_email: values.email,
-        subject: `PetDrop Order Confirmation ${orderNumber}`,
-        event_type: 'order_created',
-        order: {
-          order_number: orderNumber,
-          customer_name: values.full_name,
-          customer_email: values.email,
-          customer_phone: values.phone,
-          delivery_method: values.delivery_method,
-          payment_method: values.payment_method,
-          payment_status: paymentIntent.status,
-          shipping_address: {
-            emirate: values.emirate,
-            city: values.city,
-            area: values.area,
-            street: values.street,
-            building: values.building,
-            apartment: values.apartment,
-            delivery_instructions: values.delivery_instructions,
-          },
-          items: serverQuote.items.map((item) => ({
-            name: item.name,
-            variant_label: item.variant_label,
-            sku: item.sku,
-            quantity: item.quantity,
-            unit_price: item.unit_price,
-            line_total: item.line_total,
-          })),
-          subtotal: serverQuote.subtotal,
-          discount: serverQuote.discount,
-          coupon_code: serverQuote.coupon_code,
-          shipping_fee: serverQuote.shipping_fee,
-          tax: serverQuote.tax,
-          total: serverQuote.total,
-          currency: serverQuote.currency,
-          requires_prescription: serverQuote.requires_prescription,
-          prescription_id: rxUploadedId || undefined,
-        },
-        telegram_chat_id: settings.telegram_chat_id || undefined,
-        telegram_chat_id_2: settings.telegram_chat_id_2 || undefined,
-      });
+      writePendingCardSession(pendingSession);
 
-      clearCart();
-      setConfirmedOrder({
-        orderId,
-        orderNumber,
-        total: serverQuote.total,
-        currency: serverQuote.currency,
-        paymentStatus: paymentIntent.status,
-        intentId: paymentIntent.intent_id,
-      });
+      if (safePaymentUrl) {
+        // Redirect directly to N-Genius hosted payment page without requiring an extra button click
+        setRedirectingSession(pendingSession);
+        onRedirectToGateway(safePaymentUrl);
+        return;
+      }
+
+      // Local test simulator fallback when N-Genius gateway secrets are not configured
+      setLocalSimulatorSession(pendingSession);
       setStep(4);
-      pushToast(`Order ${orderNumber} placed successfully.`);
     } catch (err) {
       let message = err instanceof Error ? err.message : 'Order creation failed.';
+      let canFallbackSimulation = false;
+      let canSwitchToCod = false;
       if (message.startsWith('{')) {
         try {
-          const parsed = JSON.parse(message) as { error?: string };
-          if (parsed.error) message = parsed.error;
+          const parsed = JSON.parse(message) as {
+            error?: string;
+            message?: string;
+            can_fallback_to_simulation?: boolean;
+            can_switch_to_cod?: boolean;
+          };
+          if (parsed.message) message = parsed.message;
+          else if (parsed.error) message = parsed.error;
+          canFallbackSimulation = Boolean(parsed.can_fallback_to_simulation);
+          canSwitchToCod = Boolean(parsed.can_switch_to_cod);
         } catch {
           // keep original message
         }
       }
+      if (
+        message.toLowerCase().includes('ngenius') ||
+        message.toLowerCase().includes('gateway') ||
+        message.toLowerCase().includes('badtoken') ||
+        message.toLowerCase().includes('identity auth')
+      ) {
+        canFallbackSimulation = true;
+        canSwitchToCod = true;
+      }
+      if (canFallbackSimulation || canSwitchToCod) {
+        setGatewayNotice({
+          message,
+          canFallbackSimulation,
+          canSwitchToCod,
+        });
+      }
       pushToast(message, 'error');
     } finally {
       setPlacingOrder(false);
+    }
+  };
+
+  const handleLocalSimulatorAction = async (simulatedOutcome: 'approve' | 'decline') => {
+    if (!localSimulatorSession || typeof verifyPaymentOnServer !== 'function') return;
+    setVerifyingPayment(true);
+    try {
+      const res = await verifyPaymentOnServer({
+        intent_id: localSimulatorSession.intentId,
+        gateway_reference: localSimulatorSession.gatewayReference,
+        simulated_outcome: simulatedOutcome,
+      });
+
+      if (res.status === 'Paid') {
+        await finalizePaidCardOrder(localSimulatorSession, res);
+        return;
+      }
+
+      if (res.status === 'Failed') {
+        writePendingCardSession(null);
+        setLocalSimulatorSession(null);
+        setCancelledOrderReason({
+          orderNumber: localSimulatorSession.orderNumber,
+          reason:
+            res.result_message ||
+            res.note ||
+            'Order cancelled — card payment was declined in the test simulator.',
+        });
+        pushToast('Payment not completed — order cancelled.', 'error');
+        return;
+      }
+
+      pushToast(res.note || `Payment status: ${res.status}`, 'info');
+    } catch (err) {
+      pushToast(err instanceof Error ? err.message : 'Could not verify payment status.', 'error');
+    } finally {
+      setVerifyingPayment(false);
     }
   };
 
@@ -413,33 +1143,336 @@ export function CheckoutPage() {
     pushToast('Please complete your required contact and delivery address fields.', 'error');
   };
 
-  if (confirmedOrder && step === 4) {
+  // Cancelled / Payment-not-done Screen
+  if (cancelledOrderReason && !confirmedOrder) {
+    return (
+      <div className="max-w-2xl mx-auto px-4 py-14" data-testid="payment-cancelled-panel">
+        <div className="bg-white border border-red-200 rounded-2xl p-8 sm:p-10 space-y-6 text-center">
+          <XCircle className="w-12 h-12 text-red-600 mx-auto" />
+          <div className="space-y-2">
+            <p className="text-xs font-semibold uppercase tracking-wide text-red-700">
+              Payment Not Completed
+            </p>
+            <h1 className="text-2xl sm:text-3xl font-extrabold text-[#303A34]">
+              Order Cancelled — Payment Not Done
+            </h1>
+            <p className="text-sm text-[#8A928C]">{cancelledOrderReason.reason}</p>
+          </div>
+          <p className="text-xs text-[#303A34]/80 bg-[#F6F3E9] rounded-xl p-4">
+            No order was created and no charge was captured. Your cart items are still saved if you want to try again.
+          </p>
+          <div className="flex flex-wrap justify-center gap-3">
+            <button
+              type="button"
+              onClick={() => {
+                writePendingCardSession(null);
+                setCancelledOrderReason(null);
+                setReturnVerifyResult(null);
+                setReturnVerifyError(null);
+                setStep(cart.length > 0 && serverQuote ? 3 : 1);
+              }}
+              className="px-5 py-2.5 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433]"
+            >
+              Try Checkout Again
+            </button>
+            <Link
+              to="/shop"
+              className="px-5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm font-semibold hover:bg-[#EEF4ED]"
+            >
+              Continue Shopping
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Immediate redirect transition screen
+  if (redirectingSession && !confirmedOrder) {
+    return (
+      <div className="max-w-xl mx-auto px-4 py-16" data-testid="ngenius-redirecting-panel">
+        <div className="bg-white border border-[#E5E9E3] rounded-2xl p-8 sm:p-10 space-y-4 text-center">
+          <Loader2 className="w-10 h-10 text-[#285943] animate-spin mx-auto" />
+          <h1 className="text-2xl font-extrabold text-[#303A34]">
+            Redirecting to N-Genius Payment Page...
+          </h1>
+          <p className="text-sm text-[#8A928C]">
+            Taking you directly to Network International secure checkout. Your Order ID will be generated once payment succeeds.
+          </p>
+        </div>
+      </div>
+    );
+  }
+
+  // Handle N-Genius Return Verification (?payment_return=ngenius) before order confirmation
+  if (paymentReturnMode === 'ngenius' && !confirmedOrder) {
+    const pending = readPendingCardSession();
+    const displayOrderNum =
+      paymentReturnOrderNumber || returnVerifyResult?.order_id || pending?.orderNumber || 'Order';
+    const remainingSecs = Math.max(0, Math.ceil(pendingRemainingMs / 1000));
+
+    return (
+      <div className="max-w-2xl mx-auto px-4 py-14" data-testid="ngenius-return-panel">
+        <div className="bg-white border border-[#E5E9E3] rounded-2xl p-8 sm:p-10 space-y-6 text-center">
+          {returnVerifyResult?.status === 'Paid' ? (
+            <ShieldCheck className="w-12 h-12 text-[#285943] mx-auto" />
+          ) : (
+            <Clock className="w-12 h-12 text-amber-600 mx-auto" />
+          )}
+
+          <div className="space-y-2">
+            <p className="text-xs font-semibold text-[#285943]">
+              Network International · N-Genius Online
+              {returnVerifyResult?.sandbox_mode ? ' (Sandbox)' : ''}
+            </p>
+            <h1 className="text-2xl sm:text-3xl font-extrabold text-[#303A34]">
+              {returnVerifyResult?.status === 'Paid'
+                ? `Payment Verified (${displayOrderNum})`
+                : 'Payment Pending'}
+            </h1>
+            <p className="text-sm text-[#8A928C]">
+              {returnVerifyError
+                ? returnVerifyError
+                : returnVerifyResult?.status === 'Paid'
+                  ? returnVerifyResult.note || 'Payment confirmed with Network International N-Genius.'
+                  : `Waiting for payment confirmation from N-Genius. Your order will be generated automatically once confirmed (${remainingSecs}s remaining).`}
+            </p>
+          </div>
+
+          {!user && (
+            <div className="p-4 rounded-xl bg-[#F6F3E9] space-y-3">
+              <p className="text-xs text-[#303A34]">
+                Sign in to finalize your Network International N-Genius order against your account.
+              </p>
+              <button
+                type="button"
+                onClick={() => void signInWithGoogle()}
+                className="px-5 py-2.5 rounded-lg bg-[#285943] text-white text-xs font-semibold hover:bg-[#1E4433]"
+              >
+                Sign in with Google
+              </button>
+            </div>
+          )}
+
+          {(returnVerifyResult || pending) && (
+            <div className="bg-[#F6F3E9] rounded-xl p-5 text-left text-sm space-y-2 tabular-nums">
+              <div className="flex justify-between">
+                <span className="text-[#8A928C]">Order Reference</span>
+                <span className="font-bold">{displayOrderNum}</span>
+              </div>
+              <div className="flex justify-between">
+                <span className="text-[#8A928C]">Payment Status</span>
+                <span className="font-semibold">
+                  {returnVerifyResult?.status === 'Paid' ? 'Paid' : 'Payment Pending'}
+                </span>
+              </div>
+              {(returnVerifyResult?.gateway_state || pending?.gatewayReference) && (
+                <div className="flex justify-between">
+                  <span className="text-[#8A928C]">N-Genius Ref / State</span>
+                  <span className="font-mono text-xs">
+                    {returnVerifyResult?.gateway_reference || paymentReturnRef || pending?.gatewayReference}
+                    {returnVerifyResult?.gateway_state ? ` (${returnVerifyResult.gateway_state})` : ''}
+                  </span>
+                </div>
+              )}
+              {returnVerifyResult?.card_scheme && (
+                <div className="flex justify-between">
+                  <span className="text-[#8A928C]">Card Used</span>
+                  <span className="font-semibold">
+                    {returnVerifyResult.card_scheme} {returnVerifyResult.card_pan || ''}
+                  </span>
+                </div>
+              )}
+              {typeof pending?.total === 'number' && (
+                <div className="flex justify-between pt-2 border-t border-[#E5E9E3] text-base font-extrabold text-[#285943]">
+                  <span>Order Total</span>
+                  <span>
+                    {pending.currency || 'AED'} {pending.total.toFixed(2)}
+                  </span>
+                </div>
+              )}
+            </div>
+          )}
+
+          <div className="flex flex-wrap justify-center gap-3">
+            {user && returnVerifyResult?.status !== 'Paid' && (
+              <button
+                type="button"
+                disabled={verifyingPayment}
+                onClick={() => {
+                  const targetIntent = paymentReturnIntentId || pending?.intentId;
+                  const targetRef = paymentReturnRef || pending?.gatewayReference;
+                  if (!targetIntent && !targetRef) return;
+                  setVerifyingPayment(true);
+                  void verifyPaymentOnServer({
+                    ...(targetIntent ? { intent_id: targetIntent } : {}),
+                    ...(targetRef ? { gateway_reference: targetRef } : {}),
+                  })
+                    .then(async (res) => {
+                      setReturnVerifyResult(res);
+                      setReturnVerifyError(null);
+                      if (res.status === 'Paid' && pending?.items?.length) {
+                        await finalizePaidCardOrder(pending, res);
+                      } else if (res.status === 'Failed') {
+                        setCancelledOrderReason({
+                          orderNumber: displayOrderNum,
+                          reason:
+                            res.note ||
+                            'Order cancelled — payment was not completed on N-Genius.',
+                        });
+                      }
+                    })
+                    .catch((err) => {
+                      setReturnVerifyError(err instanceof Error ? err.message : 'Verification failed.');
+                    })
+                    .finally(() => setVerifyingPayment(false));
+                }}
+                className="inline-flex items-center gap-2 px-5 py-2.5 rounded-lg border border-[#285943] text-[#285943] text-sm font-semibold hover:bg-[#EEF4ED] disabled:opacity-50"
+              >
+                <RefreshCw className={`w-4 h-4 ${verifyingPayment ? 'animate-spin' : ''}`} />
+                Check Payment Status Now
+              </button>
+            )}
+            {returnVerifyResult?.status === 'Paid' && (
+              <Link
+                to={`/account/orders?order=${encodeURIComponent(displayOrderNum)}`}
+                className="px-5 py-2.5 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433]"
+              >
+                Track Order
+              </Link>
+            )}
+            <Link
+              to="/shop"
+              className="px-5 py-2.5 rounded-lg border border-[#E5E9E3] text-sm font-semibold hover:bg-[#EEF4ED]"
+            >
+              Continue Shopping
+            </Link>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Local test payment simulator (when N-Genius portal credentials are absent & no payment_url)
+  if (localSimulatorSession && !confirmedOrder) {
     return (
       <div className="max-w-2xl mx-auto px-4 py-14">
         <div className="bg-white border border-[#E5E9E3] rounded-2xl p-8 sm:p-10 space-y-6 text-center">
+          <Clock className="w-12 h-12 text-amber-600 mx-auto" />
+          <div className="space-y-2">
+            <p className="text-xs font-semibold text-[#285943]">
+              Network International · Local Test Payment Mode
+            </p>
+            <h1 className="text-2xl sm:text-3xl font-extrabold text-[#303A34]">
+              Payment Pending
+            </h1>
+            <p className="text-sm text-[#8A928C]">
+              Complete or decline the test card authorization below. Your Order ID will be generated once payment succeeds.
+            </p>
+          </div>
+
+          <div
+            className="p-5 rounded-xl bg-[#EEF4ED] border border-[#A8C99A] space-y-3 text-left"
+            data-testid="ngenius-local-simulator-box"
+          >
+            <div className="flex items-center justify-between gap-2">
+              <div className="flex items-center gap-2 font-bold text-[#285943] text-sm">
+                <CreditCard className="w-4 h-4" />
+                N-Genius Sandbox Test Simulator
+              </div>
+              <span className="text-[11px] font-semibold px-2 py-0.5 rounded bg-white text-[#285943] border border-[#A8C99A]">
+                Local Test Mode
+              </span>
+            </div>
+            <p className="text-xs text-[#303A34]/80">
+              Total due:{' '}
+              <strong>
+                {localSimulatorSession.currency} {localSimulatorSession.total.toFixed(2)}
+              </strong>{' '}
+              (Pending Order Ref: <span className="font-mono">{localSimulatorSession.orderNumber}</span>)
+            </p>
+            <div className="flex flex-wrap gap-2.5 pt-1">
+              <button
+                type="button"
+                disabled={verifyingPayment}
+                onClick={() => void handleLocalSimulatorAction('approve')}
+                className="px-4 py-2 rounded-lg bg-[#285943] text-white text-xs font-semibold hover:bg-[#1E4433] disabled:opacity-50"
+              >
+                Simulate Approved Card Payment
+              </button>
+              <button
+                type="button"
+                disabled={verifyingPayment}
+                onClick={() => void handleLocalSimulatorAction('decline')}
+                className="px-4 py-2 rounded-lg bg-white border border-red-300 text-red-700 text-xs font-semibold hover:bg-red-50 disabled:opacity-50"
+              >
+                Simulate Declined Card
+              </button>
+            </div>
+          </div>
+        </div>
+      </div>
+    );
+  }
+
+  // Confirmed Final Order Screen (COD or Verified Paid Online Payment)
+  if (confirmedOrder && step === 4) {
+    const isGateway = confirmedOrder.paymentMethod === 'card_gateway';
+    return (
+      <div ref={checkoutTopRef} className="max-w-2xl mx-auto px-4 py-14 scroll-mt-24" data-testid="order-confirmed-panel">
+        <div className="bg-white border border-[#E5E9E3] rounded-2xl p-8 sm:p-10 space-y-6 text-center">
           <CheckCircle2 className="w-12 h-12 text-[#285943] mx-auto" />
           <div className="space-y-2">
-            <p className="text-xs font-semibold text-[#285943]">Order Confirmed</p>
+            <p className="text-xs font-semibold text-[#285943]">
+              {isGateway ? 'Payment Confirmed · Order Generated' : 'Order Confirmed (Cash on Delivery)'}
+            </p>
             <h1 className="text-3xl font-extrabold text-[#303A34]">
               Order {confirmedOrder.orderNumber}
             </h1>
             <p className="text-sm text-[#8A928C]">
-              Thank you for shopping with PetDrop. Your order and UAE VAT invoice summary are saved in your dashboard.
+              Thank you for shopping with PetDrop. Your order is saved and currently{' '}
+              <strong className="text-[#303A34]">waiting for despatch</strong>. Use your Order ID (
+              <span className="font-mono font-semibold text-[#1F4A38]">{confirmedOrder.orderNumber}</span>
+              ) to track delivery once dispatched.
             </p>
           </div>
           <div className="bg-[#F6F3E9] rounded-xl p-5 text-left text-sm space-y-2 tabular-nums">
             <div className="flex justify-between">
-              <span className="text-[#8A928C]">Order Reference</span>
+              <span className="text-[#8A928C]">Order ID</span>
               <span className="font-bold">{confirmedOrder.orderNumber}</span>
             </div>
             <div className="flex justify-between">
-              <span className="text-[#8A928C]">Payment Status</span>
-              <span className="font-semibold">{confirmedOrder.paymentStatus}</span>
+              <span className="text-[#8A928C]">Despatch Status</span>
+              <span className="font-semibold text-amber-800">Waiting for despatch</span>
             </div>
             <div className="flex justify-between">
-              <span className="text-[#8A928C]">Intent Reference</span>
-              <span className="font-mono text-xs">{confirmedOrder.intentId}</span>
+              <span className="text-[#8A928C]">Payment Status</span>
+              <span
+                className={`font-semibold ${
+                  confirmedOrder.paymentStatus === 'Paid'
+                    ? 'text-[#285943]'
+                    : confirmedOrder.paymentStatus === 'Failed'
+                      ? 'text-red-600'
+                      : 'text-[#303A34]'
+                }`}
+              >
+                {confirmedOrder.paymentStatus}
+              </span>
             </div>
+            {confirmedOrder.gatewayReference && (
+              <div className="flex justify-between">
+                <span className="text-[#8A928C]">N-Genius Reference</span>
+                <span className="font-mono text-xs">{confirmedOrder.gatewayReference}</span>
+              </div>
+            )}
+            {confirmedOrder.cardScheme && (
+              <div className="flex justify-between">
+                <span className="text-[#8A928C]">Card Paid</span>
+                <span className="font-semibold">
+                  {confirmedOrder.cardScheme} {confirmedOrder.cardPan || ''}
+                </span>
+              </div>
+            )}
             <div className="flex justify-between pt-2 border-t border-[#E5E9E3] text-base font-extrabold text-[#285943]">
               <span>Server-Verified Total</span>
               <span>
@@ -447,9 +1480,10 @@ export function CheckoutPage() {
               </span>
             </div>
           </div>
+
           <div className="flex flex-wrap justify-center gap-3">
             <Link
-              to="/account/orders"
+              to={`/account/orders?order=${encodeURIComponent(confirmedOrder.orderNumber)}`}
               className="px-5 py-2.5 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433]"
             >
               Track Order
@@ -499,7 +1533,11 @@ export function CheckoutPage() {
   }
 
   return (
-    <div className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8">
+    <div
+      ref={checkoutTopRef}
+      id="checkout-top"
+      className="max-w-6xl mx-auto px-4 sm:px-6 lg:px-8 py-10 space-y-8 scroll-mt-24"
+    >
       <div className="flex flex-wrap items-center justify-between gap-4 border-b border-[#E5E9E3] pb-4">
         <div>
           <h1 className="text-3xl font-bold text-[#303A34]">Secure UAE Checkout</h1>
@@ -512,16 +1550,38 @@ export function CheckoutPage() {
             { n: 1, label: '1. Customer & Address' },
             { n: 2, label: '2. Delivery & Rx' },
             { n: 3, label: '3. Payment & Confirm' },
-          ].map((s) => (
-            <span
-              key={s.n}
-              className={`px-3 py-1.5 rounded-lg ${
-                step === s.n ? 'bg-[#285943] text-white' : 'bg-white border border-[#E5E9E3] text-[#8A928C]'
-              }`}
-            >
-              {s.label}
-            </span>
-          ))}
+          ].map((s) => {
+            const isCurrent = step === s.n;
+            const canGoBack = s.n < step;
+            if (canGoBack) {
+              return (
+                <button
+                  key={s.n}
+                  type="button"
+                  onClick={() => {
+                    setStep(s.n as 1 | 2 | 3);
+                    scrollToCheckoutUpper(true);
+                  }}
+                  className="px-3 py-1.5 rounded-lg bg-white border border-[#285943] text-[#285943] hover:bg-[#EEF4ED] transition-colors cursor-pointer"
+                  title={`Return to ${s.label}`}
+                >
+                  {s.label}
+                </button>
+              );
+            }
+            return (
+              <span
+                key={s.n}
+                className={`px-3 py-1.5 rounded-lg ${
+                  isCurrent
+                    ? 'bg-[#285943] text-white shadow-sm'
+                    : 'bg-white border border-[#E5E9E3] text-[#8A928C]'
+                }`}
+              >
+                {s.label}
+              </span>
+            );
+          })}
         </div>
       </div>
 
@@ -783,6 +1843,7 @@ export function CheckoutPage() {
                     );
                     if (valid && check.valid) {
                       setStep(2);
+                      scrollToCheckoutUpper(true);
                     } else {
                       pushToast(
                         check.firstError ||
@@ -811,7 +1872,7 @@ export function CheckoutPage() {
                     {
                       id: 'standard',
                       title: 'Standard UAE',
-                      desc: `1–2 business days · Free over ${formatPrice(settings.free_shipping_threshold)}`,
+                      desc: `1–2 business days · ${formatPrice(settings.standard_shipping_fee)} (Free over ${formatPrice(settings.free_shipping_threshold)})`,
                     },
                     {
                       id: 'express',
@@ -821,7 +1882,7 @@ export function CheckoutPage() {
                     {
                       id: 'same_day',
                       title: 'Same-Day Dubai',
-                      desc: `Before 3 PM · ${formatPrice(45)}`,
+                      desc: `Before 3 PM · ${formatPrice(settings.same_day_shipping_fee ?? 45)}`,
                     },
                   ].map((opt) => (
                     <label
@@ -923,8 +1984,11 @@ export function CheckoutPage() {
               <div className="flex items-center justify-between pt-2">
                 <button
                   type="button"
-                  onClick={() => setStep(1)}
-                  className="px-4 py-2.5 rounded-lg border border-[#E5E9E3] text-sm font-semibold"
+                  onClick={() => {
+                    setStep(1);
+                    scrollToCheckoutUpper(true);
+                  }}
+                  className="px-4 py-2.5 rounded-lg border border-[#E5E9E3] text-sm font-semibold hover:bg-[#EEF4ED] transition-colors"
                 >
                   Back
                 </button>
@@ -956,30 +2020,117 @@ export function CheckoutPage() {
                 {settings.online_gateway_enabled && (
                   <label className="flex items-start gap-3 p-4 rounded-xl border border-[#E5E9E3] cursor-pointer hover:border-[#285943]">
                     <input type="radio" value="card_gateway" {...register('payment_method')} className="mt-1 accent-[#285943]" />
-                    <div>
-                      <p className="text-sm font-bold">UAE Online Gateway (Sandbox Intent)</p>
+                    <div className="flex-1 space-y-1">
+                      <div className="flex flex-wrap items-center justify-between gap-2">
+                        <p className="text-sm font-bold text-[#303A34]">
+                          {gatewayConfig?.sandbox_mode
+                            ? 'Network International (N-Genius Online Sandbox)'
+                            : 'Card / Apple Pay / Payment Link (Network International N-Genius)'}
+                        </p>
+                        <span
+                          className={`text-[11px] font-semibold px-2 py-0.5 rounded border ${
+                            gatewayConfig?.ngenius_configured
+                              ? 'bg-[#EEF4ED] text-[#285943] border-[#A8C99A]'
+                              : 'bg-[#F6F3E9] text-[#303A34] border-[#E5E9E3]'
+                          }`}
+                        >
+                          {gatewayConfig?.ngenius_configured
+                            ? gatewayConfig?.sandbox_mode
+                              ? 'Direct Redirect Ready (Sandbox)'
+                              : 'Direct Payment Redirect Ready'
+                            : 'Local Test Mode'}
+                        </span>
+                      </div>
                       <p className="text-xs text-[#8A928C]">
-                        Creates an idempotent payment intent ready for Telr / Network International / Stripe UAE credentials. No live card charge occurs in sandbox mode.
+                        {gatewayConfig?.ngenius_configured
+                          ? 'Redirects immediately to the N-Genius Hosted Payment Page. Your Order ID is generated once payment succeeds.'
+                          : 'Opens the local N-Genius payment test confirmation until live API secrets are configured.'}
                       </p>
                     </div>
                   </label>
                 )}
               </div>
 
+              {gatewayNotice && (
+                <div className="p-4 rounded-xl bg-amber-50 border border-amber-300 text-amber-950 space-y-2.5">
+                  <div className="flex items-start gap-2.5">
+                    <ShieldAlert className="w-5 h-5 text-amber-600 shrink-0 mt-0.5" />
+                    <div className="space-y-1.5 text-xs flex-1">
+                      <p className="font-bold text-sm text-amber-950">
+                        N-Genius Payment Gateway Notice
+                      </p>
+                      <p className="text-amber-900/90 leading-relaxed font-mono text-[11px] bg-white/60 p-2 rounded border border-amber-200">
+                        {gatewayNotice.message}
+                      </p>
+                      <p className="text-[11px] text-amber-800">
+                        You can switch to Cash on Delivery or complete this order now using the built-in test simulator while portal credentials are verified.
+                      </p>
+                      <div className="pt-2 flex flex-wrap items-center gap-2">
+                        {gatewayNotice.canSwitchToCod && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              setValue('payment_method', 'cod');
+                              setGatewayNotice(null);
+                              pushToast('Switched to Cash on Delivery. Click Place Order to confirm.', 'info');
+                            }}
+                            className="px-3.5 py-1.5 rounded-lg bg-[#285943] text-white text-xs font-semibold hover:bg-[#1E4533] transition"
+                          >
+                            Switch to Cash on Delivery (COD)
+                          </button>
+                        )}
+                        {gatewayNotice.canFallbackSimulation && (
+                          <button
+                            type="button"
+                            onClick={() => {
+                              const formValues = getValues();
+                              void onConfirmOrder(formValues, true);
+                            }}
+                            className="px-3.5 py-1.5 rounded-lg bg-white border border-amber-400 text-amber-900 text-xs font-semibold hover:bg-amber-100/60 transition"
+                          >
+                            Complete with Test Payment Simulator
+                          </button>
+                        )}
+                        {Boolean(user?.email && user.email.toLowerCase() === BOOTSTRAP_ADMIN_EMAIL.toLowerCase()) && (
+                          <Link
+                            to="/admin?tab=settings"
+                            className="px-3.5 py-1.5 rounded-lg bg-amber-200/80 border border-amber-400 text-amber-950 text-xs font-semibold hover:bg-amber-200 transition"
+                          >
+                            Open Admin Gateway Settings
+                          </Link>
+                        )}
+                      </div>
+                    </div>
+                  </div>
+                </div>
+              )}
+
               <div className="flex items-center justify-between pt-2">
                 <button
                   type="button"
-                  onClick={() => setStep(2)}
-                  className="px-4 py-2.5 rounded-lg border border-[#E5E9E3] text-sm font-semibold"
+                  onClick={() => {
+                    setStep(2);
+                    scrollToCheckoutUpper(true);
+                  }}
+                  className="px-4 py-2.5 rounded-lg border border-[#E5E9E3] text-sm font-semibold hover:bg-[#EEF4ED] transition-colors"
                 >
                   Back
                 </button>
                 <button
                   type="submit"
                   disabled={placingOrder}
-                  className="px-6 py-3 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433] disabled:opacity-50"
+                  className="px-6 py-3 rounded-lg bg-[#285943] text-white text-sm font-semibold hover:bg-[#1E4433] disabled:opacity-50 inline-flex items-center gap-2"
                 >
-                  {placingOrder ? 'Placing Order...' : `Place Order (${serverQuote.currency} ${serverQuote.total.toFixed(2)})`}
+                  {placingOrder ? (
+                    'Connecting...'
+                  ) : watchedPaymentMethod === 'card_gateway' ? (
+                    <>
+                      Place Order &amp; Pay ({serverQuote.currency} {serverQuote.total.toFixed(2)})
+                      <ExternalLink className="w-4 h-4" />
+                    </>
+                  ) : (
+                    `Place Order (${serverQuote.currency} ${serverQuote.total.toFixed(2)})`
+                  )}
                 </button>
               </div>
             </div>
